@@ -60,6 +60,9 @@ pub struct Report {
     pub avg_agents_gb: f64,
     /// Per workspace, by average memory.
     pub agents: Vec<AgentUsage>,
+    /// When apps usually sit idle, learned over the whole history (filled in by
+    /// the caller: `build` only sees the report's window).
+    pub habits: Vec<super::habits::Habit>,
     pub advice: Vec<String>,
 }
 

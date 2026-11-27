@@ -13,10 +13,13 @@ build daemons, emulators, Docker and three browsers on one Mac (or Linux box) at
 - **Frees memory safely**: three tiers (`safe`, `confirm`, `info`). It never touches a busy process, and before
   every signal it checks the process start time so a reused PID is never hit.
 - **Learns your habits**: a tiny background sampler (~4.6 MB RAM, ~3 MB of history a day) shows what you keep open
-  and forget, what pressure looks like across the day, and what to change.
+  and forget, what pressure looks like across the day, and what to change. It learns when your apps usually
+  sit idle ("the Android emulator is usually idle after 19:00") and reminds you at that time.
+- **Memory per agent session**: what each Claude Code / Codex / Gemini session holds with its MCP servers,
+  builds and dev servers, per Conductor workspace or git checkout.
 - **AI-friendly**: `--json` on every command, plus an MCP server so your agents can check headroom before
   heavy builds and clean up after themselves.
-- Written in Rust: one ~800 KB binary with three dependencies (`libc`, `serde`, `serde_json`). It reads the
+- Written in Rust: one ~950 KB binary with three dependencies (`libc`, `serde`, `serde_json`). It reads the
   kernel directly (libproc, host_statistics64) without spawning `ps` or `top`; a full scan of ~1,000 processes
   takes about 20 ms. Everything stays on your machine.
 
@@ -88,7 +91,9 @@ ramster suggest              # every finding with id, tier, size, reason and a p
 ramster free --safe          # free all safe items (idle build daemons, orphaned MCP/LSP servers, ...)
 ramster free docker          # free by id or rule name; asks before "confirm" items
 ramster free --all --yes     # everything actionable, no questions
-ramster report --hours 24    # behaviour: pressure over the day, heaviest and "forgotten" apps, advice
+ramster agents               # memory per AI agent session and workspace
+ramster report --hours 24    # behaviour: pressure over the day, heaviest and "forgotten" apps, agent
+                             # sessions, learned habits, advice
 ramster rules                # custom rules loaded from ~/.ramster/rules.d
 ```
 
@@ -151,7 +156,9 @@ claude mcp add --scope user ramster -- ~/.local/bin/ramster mcp            # Cla
 codex mcp add ramster -- ~/.local/bin/ramster mcp                           # Codex
 ```
 
-Tools: `memory_status`, `memory_check {need_mb}`, `memory_suggest`, `memory_free {ids, confirm}`, `memory_report {hours}`.
+Tools: `memory_status`, `memory_check {need_mb}`, `memory_suggest`, `memory_free {ids, confirm}`, `memory_agents`,
+`memory_report {hours}`. `memory_agents` marks the session the server runs in as `current`, so an agent can see
+what it holds itself and what the other sessions on the machine hold.
 The server tells agents to call `memory_check` before heavy work, to free only `safe` items on their own,
 and to ask you before anything in the `confirm` tier. `memory_free` refuses `confirm` items unless `confirm=true`.
 
@@ -173,6 +180,12 @@ Before starting memory-heavy work (Gradle/Xcode builds, emulators, Docker, big t
   gzipped (`.ndjson.gz`, ~14× smaller) with the system `gzip`; ramster reads both forms.
 - Under sustained pressure it shows a notification with the biggest reclaimable items (at most every 30 min).
 - With `"auto_free_safe": true` it frees `safe` items on its own while pressure stays at warning or worse.
+- Every 6 hours it learns habits from the whole history and caches them in `~/.ramster/habits.json`: for
+  each app, the longest stretch of hours in which it sat idle at least 85% of the time it ran, on 3 or more
+  days, holding 500 MB or more. When such an app is idle again during its hours and holds over 1 GB, it
+  notifies you once that day with the command that frees it (`"habit_hints": false` turns this off).
+  `ramster suggest` adds "usually idle after 19:00 on your days" to matching findings.
+- It also records memory per agent workspace, for the report's "AI agent sessions" section.
 
 `~/.ramster/config.json`:
 
@@ -183,6 +196,7 @@ Before starting memory-heavy work (Gradle/Xcode builds, emulators, Docker, big t
   "idle_minutes": 20,
   "notify": true,
   "auto_free_safe": false,
+  "habit_hints": true,
   "never_touch": ["my-important-server"],
   "quit_candidates": []
 }
@@ -251,9 +265,33 @@ On Linux, everything comes from `/proc` and `/sys`, without subprocesses:
 - **System**: `/proc/meminfo` (used = total − available), zswap and zram for compressed memory, and PSI
   (`/proc/pressure/memory`) for pressure: warning when tasks stall on memory more than ~5% of the last
   minute, critical when everything stalls. Without PSI, available memory below 15% / 5%.
+- **Electron and editors**: Electron apps are recognised by `resources/app.asar` next to their executable;
+  the extension host of VS Code and its forks is the editor's Node utility process (terminal shells below it,
+  and what runs in them, are not counted as extensions).
 
 Processes owned by other users (root daemons, WindowServer) show up in the system totals but not per process,
 unless you run ramster as root.
+
+## Memory per agent session
+
+```sh
+ramster agents          # or --json; MCP: memory_agents
+```
+
+```
+AI agent sessions · 4 · 3.9 GB  8% of RAM, with everything each session started
+     2.1 GB  claude     shop/lisbon                  up 1h55m · 9 procs · cpu 3.2% [pid 84122]
+             Vite dev server 1.2 GB, MCP firebase-tools mcp 210 MB, tsserver.js 180 MB
+     ...
+By repository
+     3.1 GB  shop                                    3 session(s)
+```
+
+A session is an agent CLI that no other agent started, plus everything it still parents: MCP servers,
+language servers, sub-agents, and builds or dev servers it ran through a shell. Sessions are named by
+Conductor workspace (`<repo>/<workspace>`), else by the git checkout they run in, else by directory.
+Daemons that detach on purpose (Gradle, Kotlin, Docker) and MCP servers orphaned by a finished session
+aren't attributed to a session; `ramster suggest` reports those.
 
 ## How it compares
 

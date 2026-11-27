@@ -5,7 +5,7 @@ use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use ramster::analyze::rules::CONFIRM;
-use ramster::analyze::{self, act, report};
+use ramster::analyze::{self, act};
 use ramster::config::Config;
 use ramster::util::{ask, fmt_gb, fmt_mb, now_unix};
 use ramster::{daemon, history, mcp, setup, ui, VERSION};
@@ -259,7 +259,7 @@ fn report_cmd(args: Vec<String>, json_out: bool) -> Result<(), String> {
         println!("No history yet. Start the background sampler with:\n\n  ramster agent install\n\nIt samples once a minute and uses a few MB of RAM. Come back in a few hours (a full working day is best).");
         return Ok(());
     }
-    let r = report::build(&samples);
+    let r = mcp::report_with_habits(&samples, &Config::load());
     if json_out {
         return print_json(&serde_json::to_value(&r).map_err(|e| e.to_string())?);
     }

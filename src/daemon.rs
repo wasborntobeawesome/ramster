@@ -7,11 +7,11 @@
 use std::time::{Duration, Instant};
 
 use crate::analyze::rules::{self, SAFE};
-use crate::analyze::{act, agents, cpu_between, dev_kind, is_system_path, Snapshot};
+use crate::analyze::{act, agents, cpu_between, dev_kind, habits, is_system_path, Snapshot};
 use crate::config::{self, Config};
 use crate::history::{self, Group, ProcRec, Sample, Sys};
 use crate::probe::{self, Proc};
-use crate::util::{fmt_mb, now_unix, run, uid};
+use crate::util::{fmt_mb, local_date, local_hour, now_unix, run, uid};
 
 #[cfg(target_os = "macos")]
 const LABEL: &str = "dev.ramster.daemon";
@@ -26,6 +26,8 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
     let mut prev: Option<(Vec<Proc>, Instant)> = None;
     let (mut last_notify, mut last_auto, mut last_prune) = (0i64, 0i64, 0i64);
     let mut warn_streak = 0;
+    let mut learned: Vec<habits::Habit> = Vec::new();
+    let mut hints = Hints::default();
     logf(&format!(
         "daemon started: interval {}s, history in {}",
         cfg.interval_sec,
@@ -49,10 +51,17 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
             };
             if warn_streak >= 2 {
                 react(&cfg, &mut snap, &mut last_notify, &mut last_auto);
+            } else if cfg.notify && cfg.habit_hints {
+                hints.check(&cfg, &mut snap, &learned, &mut last_notify);
             }
         }
         if now_unix() - last_prune > 6 * 3600 {
             history::prune(cfg.retention_days);
+            // Relearn habits from all history: streamed, so it stays small.
+            learned = habits::learn_from_history(cfg.retention_days);
+            if let Err(e) = habits::save_cached(&learned) {
+                logf(&format!("write habits: {e}"));
+            }
             last_prune = now_unix();
         }
         prev = Some((slim_copy, now));
@@ -196,6 +205,73 @@ fn react(cfg: &Config, snap: &mut Snapshot, last_notify: &mut i64, last_auto: &m
         ),
         &format!("{}. Run: ramster free", top.join(", ")),
     );
+}
+
+// ---- habit hints -------------------------------------------------------------
+
+/// "The Android emulator is usually idle by now": when an app is idle at an
+/// hour it usually sits idle, say so once a day, with the command that frees it.
+#[derive(Default)]
+struct Hints {
+    last_check: i64,
+    /// app → local date it was last mentioned.
+    told: std::collections::HashMap<String, String>,
+}
+
+impl Hints {
+    fn check(
+        &mut self,
+        cfg: &Config,
+        snap: &mut Snapshot,
+        learned: &[habits::Habit],
+        last_notify: &mut i64,
+    ) {
+        let now = now_unix();
+        if now - self.last_check < 900 || now - *last_notify < 1800 {
+            return;
+        }
+        self.last_check = now;
+        let today = local_date(now);
+        let due: Vec<&habits::Habit> = habits::due(learned, local_hour(now) as u32)
+            .filter(|h| self.told.get(&h.app) != Some(&today))
+            .filter(|h| snap.group(&h.app).is_some_and(|g| g.mb >= 1024))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let window = cfg.idle_minutes as i64 * 60;
+        snap.attach_history(&history::load(now - window - 120), window);
+        let Some(h) = due
+            .into_iter()
+            .filter(|h| {
+                let i = snap.idle_group(&h.app, cfg.idle_minutes);
+                i.known && i.idle
+            })
+            .max_by_key(|h| snap.group(&h.app).map(|g| g.mb))
+        else {
+            return;
+        };
+        let Some(g) = snap.group(&h.app) else { return };
+        // Name the finding that frees it, when a rule has one.
+        let fs = rules::suggest(snap, cfg);
+        let how = fs
+            .iter()
+            .filter(|f| f.actionable())
+            .find(|f| f.pids.iter().any(|p| g.pids.contains(p)))
+            .map(|f| format!("Run: ramster free {}", f.id))
+            .unwrap_or_else(|| "Quit it if you're done for now.".into());
+        notify(
+            &format!("{} is usually idle by now", h.app),
+            &format!(
+                "It's idle again and holds {} (on your days it's idle {}). {how}",
+                fmt_mb(g.mb),
+                h.when()
+            ),
+        );
+        logf(&format!("habit hint: {} ({})", h.app, h.when()));
+        self.told.insert(h.app.clone(), today);
+        *last_notify = now;
+    }
 }
 
 // ---- notifications ------------------------------------------------------------

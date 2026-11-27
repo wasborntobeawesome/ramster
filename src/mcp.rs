@@ -7,11 +7,11 @@ use std::io::{BufRead, Write};
 use std::time::Duration;
 
 use crate::analyze::rules::{Finding, CONFIRM, SAFE};
-use crate::analyze::{self, act, report, Snapshot};
+use crate::analyze::{self, act, habits, report, Snapshot};
 use crate::config::Config;
 use crate::history;
 use crate::probe;
-use crate::util::now_unix;
+use crate::util::{local_hour, now_unix};
 
 const LATEST_PROTOCOL: &str = "2025-11-25";
 /// Versions whose message shapes this server handles.
@@ -65,7 +65,7 @@ fn tools() -> Value {
         },
         {
             "name": "memory_report",
-            "description": "Usage behaviour over the last N hours from the background daemon: pressure over time, heaviest apps, and apps that held memory while idle (forgotten), with advice.",
+            "description": "Usage behaviour over the last N hours from the background daemon: pressure over time, heaviest apps, apps that held memory while idle (forgotten), AI agent sessions per workspace, habits learned over the whole history (when apps usually sit idle), with advice.",
             "inputSchema": {"type": "object", "properties": {"hours": {"type": "number", "description": "window, default 24"}}},
             "annotations": {"readOnlyHint": true}
         }
@@ -190,7 +190,7 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
                     json!({"error": "no history yet: the background daemon isn't running. The user can start it with `ramster agent install`."}),
                 );
             }
-            Ok(json!({"report": report::build(&samples)}))
+            Ok(json!({"report": report_with_habits(&samples, &cfg)}))
         }
         _ => Err(format!("unknown tool {name:?}")),
     }
@@ -201,8 +201,24 @@ pub fn findings(cfg: &Config) -> Result<(Snapshot, Vec<Finding>), String> {
     let mut s = analyze::take(Duration::from_secs(1))?;
     let window = cfg.idle_minutes as i64 * 60;
     s.attach_history(&history::load(now_unix() - window - 120), window);
-    let fs = analyze::rules::suggest(&s, cfg);
+    let mut fs = analyze::rules::suggest(&s, cfg);
+    annotate_habits(&mut fs, &s);
     Ok((s, fs))
+}
+
+/// "usually idle after 19:00" next to findings, from what the daemon learned.
+fn annotate_habits(fs: &mut [Finding], s: &Snapshot) {
+    let hs = habits::load_cached();
+    if !hs.is_empty() {
+        habits::annotate(fs, s, &hs, local_hour(now_unix()) as u32);
+    }
+}
+
+/// The behaviour report for `samples`, plus habits learned over all history.
+pub fn report_with_habits(samples: &[history::Sample], cfg: &Config) -> report::Report {
+    let mut r = report::build(samples);
+    r.habits = habits::learn_from_history(cfg.retention_days);
+    r
 }
 
 /// Findings measured against an earlier process listing (the CPU window is the
@@ -223,7 +239,8 @@ pub fn findings_since(
     let window = cfg.idle_minutes as i64 * 60;
     s.attach_history(&history::load(now_unix() - window - 120), window);
     // Interactive path: never wait on docker/lsof; cached facts refresh in the background.
-    let fs = analyze::rules::suggest_nonblocking(&s, cfg);
+    let mut fs = analyze::rules::suggest_nonblocking(&s, cfg);
+    annotate_habits(&mut fs, &s);
     Ok((s, fs))
 }
 

@@ -375,6 +375,17 @@ pub fn report(r: &Report) {
         }
         println!();
     }
+    if !r.habits.is_empty() {
+        println!(
+            "{}{}",
+            c(BOLD, "Habits"),
+            c(DIM, "  (learned over all history: when apps sit idle)")
+        );
+        for h in r.habits.iter().take(8) {
+            println!("  • {}", h.text);
+        }
+        println!();
+    }
     if r.peak_agent_sessions > 0 {
         println!(
             "{}{}",

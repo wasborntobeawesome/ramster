@@ -5,6 +5,7 @@ pub mod agents;
 pub mod custom;
 pub mod devtools;
 pub mod facts;
+pub mod habits;
 pub mod report;
 pub mod rules;
 

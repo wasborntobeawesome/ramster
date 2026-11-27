@@ -71,13 +71,20 @@ proc-janitor's grace period (we require 2 min of age).
   memory, apps grouped by their systemd scope, orphans adopted by `systemd --user` treated like launchd's;
   systemd user service for the sampler, `notify-send` notifications, SIGTERM instead of AppleScript quit.
   Static musl binaries for x86_64 and arm64 in releases; CI runs on Linux too.
-  Not yet: Electron and VS Code extension-host detection on Linux (they look for macOS bundles).
+  Electron apps (by `resources/app.asar`) and VS Code-style extension hosts (the editor's Node utility
+  process, terminals excluded) are detected on Linux too.
 - Windows backend (working set / private bytes, `taskkill`), lower priority
 
-### v0.4: smarter
-- Learn per-user patterns from history ("the emulator is usually idle after 19:00") and suggest at the right time
-- Per-agent accounting: memory per Conductor workspace / agent session, so a multi-agent orchestrator
-  can schedule builds instead of running five at once
+### v0.4: smarter (done)
+- Habits (`analyze/habits.rs`): per app and local hour, how often it sat idle while running; the longest run of
+  hours idle ≥85% of the time on ≥3 days becomes a habit ("the emulator is usually idle after 19:00"). The
+  daemon streams the whole history through the learner every 6 h (no samples held, footprint stays ~4 MB),
+  caches `habits.json`, and notifies once a day per app when it is idle again in its hours. `suggest` notes
+  the habit on matching findings; `report` lists them. Not yet: weekday vs weekend patterns.
+- Per-agent accounting (`analyze/agents.rs`): each agent CLI's process tree (MCP servers, language servers,
+  sub-agents, builds and dev servers through shells), named by Conductor workspace or git checkout.
+  `ramster agents`, MCP `memory_agents` (marks the caller's own session), per-workspace history in the
+  sampler and an "AI agent sessions" report section. Detached daemons (Gradle, Docker) aren't attributed.
 
 ### Principles
 - Local only: no telemetry, no network.

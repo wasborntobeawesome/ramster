@@ -44,7 +44,7 @@ mod bar {
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
     use ramster::analyze::rules::{Finding, CONFIRM, INFO, SAFE};
-    use ramster::analyze::{act, report};
+    use ramster::analyze::{act, habits, report};
     use ramster::config::Config;
     use ramster::util::{fmt_gb, fmt_mb, now_unix, run as run_cmd};
     use ramster::{daemon, history, mcp, probe};
@@ -692,6 +692,13 @@ mod bar {
                         u.idle_percent,
                         u.idle_gb_hours
                     );
+                }
+            }
+            let learned = habits::load_cached();
+            if !learned.is_empty() {
+                t += "\nHabits:\n";
+                for h in learned.iter().take(4) {
+                    t += &format!("  • {}\n", h.text);
                 }
             }
             t += "\nHeaviest:\n";
