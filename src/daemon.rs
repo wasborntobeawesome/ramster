@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use crate::analyze::rules::{self, SAFE};
-use crate::analyze::{act, cpu_between, dev_kind, is_system_path, Snapshot};
+use crate::analyze::{act, agents, cpu_between, dev_kind, is_system_path, Snapshot};
 use crate::config::{self, Config};
 use crate::history::{self, Group, ProcRec, Sample, Sys};
 use crate::probe::{self, Proc};
@@ -93,6 +93,21 @@ pub fn to_sample(s: &Snapshot) -> Sample {
             m: g.mb as u32,
             c: (g.cpu_percent.max(0.0) * 10.0) as u32,
             k: g.procs.min(u16::MAX as usize) as u16,
+        });
+    }
+    // Agent sessions per workspace, for the report. Workspace names come from
+    // each session's cwd: one syscall per session.
+    for w in agents::account(s, None)
+        .workspaces
+        .iter()
+        .filter(|w| w.mb >= 20)
+        .take(30)
+    {
+        smp.a.push(Group {
+            n: w.name.clone(),
+            m: w.mb as u32,
+            c: (w.cpu_percent.max(0.0) * 10.0) as u32,
+            k: w.sessions.min(u16::MAX as usize) as u16,
         });
     }
     // Only what idle detection needs: big processes, dev daemons, and detached

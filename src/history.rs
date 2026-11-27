@@ -20,6 +20,9 @@ pub struct Sample {
     pub g: Vec<Group>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub p: Vec<ProcRec>,
+    /// AI agent sessions per workspace (`n` workspace, `k` sessions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub a: Vec<Group>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

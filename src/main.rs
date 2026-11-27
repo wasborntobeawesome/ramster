@@ -19,6 +19,8 @@ Usage:
   ramster free                show the free plan (dry run)
   ramster free --safe         free every \"safe\" item (idle build daemons, orphaned MCP/LSP servers)
   ramster free <id|rule>...   free specific items (asks before \"confirm\" items unless --yes)
+  ramster agents              memory per AI agent session and workspace (with their MCP servers,
+                              builds and dev servers)
   ramster report [--hours N]  your usage behaviour over time (needs the daemon)
   ramster rules               custom rules from ~/.ramster/rules.d and any errors in them
   ramster daemon              run the sampler in the foreground
@@ -52,6 +54,7 @@ fn main() {
         "status" | "s" => status(json_out),
         "suggest" | "sg" => suggest(json_out),
         "free" | "f" => free(args, json_out),
+        "agents" | "ag" => agents_cmd(json_out),
         "report" | "r" => report_cmd(args, json_out),
         "rules" => rules_cmd(json_out),
         "daemon" => daemon::run_daemon(Config::load()),
@@ -221,6 +224,17 @@ fn free(mut args: Vec<String>, json_out: bool) -> Result<(), String> {
             ui::pressure_word(a.mem.pressure)
         );
     }
+    Ok(())
+}
+
+fn agents_cmd(json_out: bool) -> Result<(), String> {
+    let s = analyze::take(Duration::from_millis(500))?;
+    let a = analyze::agents::account(&s, Some(std::process::id() as i32));
+    if json_out {
+        return print_json(&json!({"memory": mcp::mem_view(&s), "agents": a}));
+    }
+    ui::mem_line(&s);
+    ui::agents(&a, s.mem.total);
     Ok(())
 }
 

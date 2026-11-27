@@ -21,7 +21,8 @@ const INSTRUCTIONS: &str = "ramster reports and frees RAM on this Mac. Several a
 - Call memory_check before heavy work (Gradle/Xcode builds, emulators/simulators, Docker, big test suites, large installs).
 - If it says there's not enough headroom, free the \"safe\" items it lists with memory_free (idle build daemons, orphaned MCP/LSP servers). They restart on demand.
 - \"confirm\" items (emulators, Docker, GUI apps, detached processes) stop things a human may be using. Ask the user first, then call memory_free with confirm=true.
-- Never free anything just to tidy up when pressure is normal and headroom is fine.";
+- Never free anything just to tidy up when pressure is normal and headroom is fine.
+- memory_agents shows what each agent session (with its MCP servers, builds and dev servers) holds. When several agents share this machine, use it to decide whether to wait for another session's heavy work to finish instead of starting yours.";
 
 fn tools() -> Value {
     json!([
@@ -55,6 +56,12 @@ fn tools() -> Value {
                 "force": {"type": "boolean", "description": "SIGKILL processes that ignore SIGTERM"}
             }, "required": ["ids"]},
             "annotations": {"destructiveHint": true}
+        },
+        {
+            "name": "memory_agents",
+            "description": "Memory per AI agent session (Claude Code, Codex, Cursor agent, Gemini CLI, ...) and per workspace: each session's CLI plus the MCP servers, language servers, builds and dev servers it started. The session this server runs in is marked current. Read-only; takes about half a second.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true}
         },
         {
             "name": "memory_report",
@@ -165,6 +172,11 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
                 .unwrap_or(false);
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
             free(&cfg, &ids, confirm, force)
+        }
+        "memory_agents" => {
+            let s = analyze::take(Duration::from_millis(500))?;
+            let a = analyze::agents::account(&s, Some(std::process::id() as i32));
+            Ok(json!({"memory": mem_view(&s), "agents": a}))
         }
         "memory_report" => {
             let hours = args
@@ -352,6 +364,7 @@ mod tests {
                 "memory_check",
                 "memory_suggest",
                 "memory_free",
+                "memory_agents",
                 "memory_report"
             ]
         );

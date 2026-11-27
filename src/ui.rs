@@ -3,11 +3,12 @@
 use std::io::IsTerminal;
 use std::sync::OnceLock;
 
+use crate::analyze::agents::Accounting;
 use crate::analyze::report::Report;
 use crate::analyze::rules::{Finding, CONFIRM, SAFE};
 use crate::analyze::Snapshot;
 use crate::probe::pressure_name;
-use crate::util::{fmt_gb, fmt_mb, fmt_stamp};
+use crate::util::{fmt_gb, fmt_mb, fmt_minutes, fmt_stamp};
 
 pub const RED: &str = "31";
 pub const GREEN: &str = "32";
@@ -199,6 +200,106 @@ pub fn findings(fs: &[Finding], compact: bool) {
     }
 }
 
+pub fn agents(a: &Accounting, total_bytes: u64) {
+    if a.sessions.is_empty() {
+        println!("{}", c(DIM, "No AI agent sessions running."));
+        return;
+    }
+    println!(
+        "{}  {}",
+        c(
+            BOLD,
+            &format!(
+                "AI agent sessions · {} · {}",
+                a.sessions.len(),
+                fmt_mb(a.total_mb)
+            )
+        ),
+        c(
+            DIM,
+            &format!(
+                "{:.0}% of RAM, with everything each session started",
+                a.total_mb as f64 / (total_bytes >> 20).max(1) as f64 * 100.0
+            )
+        )
+    );
+    for x in &a.sessions {
+        let cpu = if x.cpu_percent >= 0.0 {
+            format!("cpu {:.1}%", x.cpu_percent)
+        } else {
+            String::new()
+        };
+        let you = if x.current {
+            c(GREEN, " ← this session")
+        } else {
+            String::new()
+        };
+        println!(
+            "  {:>9}  {:<10} {:<28} {}{you}",
+            fmt_mb(x.mb),
+            trunc(&x.agent, 10),
+            trunc(&x.workspace, 28),
+            c(
+                DIM,
+                &format!(
+                    "up {} · {} procs · {cpu} [pid {}]",
+                    fmt_minutes(x.age_minutes as f64),
+                    x.procs,
+                    x.pid
+                )
+            )
+        );
+        if !x.parts.is_empty() {
+            let parts: Vec<String> = x
+                .parts
+                .iter()
+                .map(|p| format!("{} {}", p.name, fmt_mb(p.mb)))
+                .collect();
+            println!("             {}", c(DIM, &parts.join(", ")));
+        }
+    }
+    println!();
+    // Conductor names workspaces "<repo>/<workspace>": sum per repository too.
+    let mut repos: Vec<(String, usize, u64)> = Vec::new();
+    for w in &a.workspaces {
+        let repo = w.name.split('/').next().unwrap_or(&w.name);
+        match repos.iter_mut().find(|r| r.0 == repo) {
+            Some(r) => (r.1, r.2) = (r.1 + w.sessions, r.2 + w.mb),
+            None => repos.push((repo.to_string(), w.sessions, w.mb)),
+        }
+    }
+    repos.sort_by(|x, y| y.2.cmp(&x.2).then(x.0.cmp(&y.0)));
+    let shared = |n: usize| n > 1;
+    if a.workspaces.iter().any(|w| shared(w.sessions)) {
+        println!("{}", c(BOLD, "By workspace"));
+        for w in &a.workspaces {
+            println!(
+                "  {:>9}  {:<39} {}",
+                fmt_mb(w.mb),
+                trunc(&w.name, 39),
+                c(DIM, &format!("{} session(s)", w.sessions))
+            );
+        }
+        println!();
+    }
+    if repos.len() < a.workspaces.len() && repos.iter().any(|r| shared(r.1)) {
+        println!("{}", c(BOLD, "By repository"));
+        for (name, n, mb) in &repos {
+            println!(
+                "  {:>9}  {:<39} {}",
+                fmt_mb(*mb),
+                trunc(name, 39),
+                c(DIM, &format!("{n} session(s)"))
+            );
+        }
+        println!();
+    }
+    println!(
+        "{}",
+        c(DIM, "Daemons that detach (Gradle, Kotlin, Docker) and orphaned MCP servers are not counted per session; see `ramster suggest`.")
+    );
+}
+
 pub fn report(r: &Report) {
     println!(
         "{} {} → {}  ({} samples, {:.1} h observed)\n",
@@ -270,6 +371,30 @@ pub fn report(r: &Report) {
                         u.idle_percent
                     )
                 )
+            );
+        }
+        println!();
+    }
+    if r.peak_agent_sessions > 0 {
+        println!(
+            "{}{}",
+            c(BOLD, "AI agent sessions"),
+            c(
+                DIM,
+                &format!(
+                    "  (peak {} at once using {:.1} GB · {:.1} GB on average while any ran)",
+                    r.peak_agent_sessions, r.peak_agents_gb, r.avg_agents_gb
+                )
+            )
+        );
+        for a in &r.agents {
+            println!(
+                "  {:<32} {:>9}  peak {:<9}  {:>5.1} h  {}",
+                trunc(&a.workspace, 32),
+                fmt_mb(a.avg_mb),
+                fmt_mb(a.peak_mb),
+                a.active_hours,
+                c(DIM, &format!("up to {} session(s)", a.peak_sessions))
             );
         }
         println!();

@@ -461,7 +461,7 @@ pub(super) fn extension_hosts(c: &Ctx) -> Vec<Finding> {
 }
 
 /// "tsserver.js" for `node .../tsserver.js`, else the executable.
-fn child_label(p: &Proc) -> String {
+pub(super) fn child_label(p: &Proc) -> String {
     let x = exe(p);
     if matches!(x, "node" | "bun") || x.contains("Helper") {
         if let Some(script) = p

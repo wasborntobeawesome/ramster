@@ -1,6 +1,7 @@
 //! Turns raw processes into app groups, findings and reports.
 
 pub mod act;
+pub mod agents;
 pub mod custom;
 pub mod devtools;
 pub mod facts;

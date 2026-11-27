@@ -470,14 +470,25 @@ fn linux_extension_host_skips_terminals() {
     let bash = with_path(p(74, 72, "bash", "bash", 5), "/usr/bin/bash");
     let build = p(75, 74, "java", "java -jar build.jar", 3000);
     // A renderer is not an extension host.
-    let mut renderer = with_path(p(76, 70, "code", &format!("{code} --type=renderer"), 900), code);
+    let mut renderer = with_path(
+        p(76, 70, "code", &format!("{code} --type=renderer"), 900),
+        code,
+    );
     renderer.app = main.app.clone();
     let s = snap(vec![main, host, pty, ra, bash, build, renderer], &[]);
     let fs = run_rules(&s, &Config::default());
     let f = find(&fs, "extension-host").expect("heavy extension host");
     assert_eq!(f.frees_mb, 500 + 60 + 1400, "{f:?}");
-    assert!(f.title.starts_with("Visual Studio Code extensions"), "{}", f.title);
-    assert!(!f.detail.contains("window"), "no window count on Linux: {}", f.detail);
+    assert!(
+        f.title.starts_with("Visual Studio Code extensions"),
+        "{}",
+        f.title
+    );
+    assert!(
+        !f.detail.contains("window"),
+        "no window count on Linux: {}",
+        f.detail
+    );
     assert!(f.detail.contains("rust-analyzer 1.4 GB"), "{}", f.detail);
     assert!(!f.pids.contains(&74) && !f.pids.contains(&75) && !f.pids.contains(&76));
 }
