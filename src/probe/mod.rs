@@ -60,6 +60,18 @@ pub fn pressure_name(level: i32) -> &'static str {
     }
 }
 
+const SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh", "elvish",
+    "pwsh",
+];
+
+/// An interactive or script shell: what runs below it was started by a person
+/// (or an agent), not by the app the shell lives in.
+pub fn is_shell(p: &Proc) -> bool {
+    let exe = p.path.rsplit('/').next().unwrap_or("");
+    SHELLS.contains(&p.name.as_str()) || SHELLS.contains(&exe)
+}
+
 const ARGS_KEEP: usize = 4096;
 
 /// Keep head and tail of huge command lines: main class and flags live at the ends.

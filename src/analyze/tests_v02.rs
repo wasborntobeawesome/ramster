@@ -452,6 +452,66 @@ fn electron_apps_are_summed() {
     );
 }
 
+#[test]
+fn linux_extension_host_skips_terminals() {
+    let code = "/usr/share/code/code";
+    let mut main = with_path(p(70, 1, "code", "/usr/share/code/code", 300), code);
+    main.app = "Visual Studio Code".into();
+    let node = "--type=utility --utility-sub-type=node.mojom.NodeService --lang=en-US";
+    let mut host = with_path(p(71, 70, "code", &format!("{code} {node}"), 500), code);
+    host.app = main.app.clone();
+    let mut pty = with_path(p(72, 70, "code", &format!("{code} {node}"), 60), code);
+    pty.app = main.app.clone();
+    let ra = with_path(
+        p(73, 71, "rust-analyzer", "rust-analyzer", 1400),
+        "/home/u/.vscode/extensions/rust-lang/server/rust-analyzer",
+    );
+    // The integrated terminal: a shell and a heavy build typed by a person.
+    let bash = with_path(p(74, 72, "bash", "bash", 5), "/usr/bin/bash");
+    let build = p(75, 74, "java", "java -jar build.jar", 3000);
+    // A renderer is not an extension host.
+    let mut renderer = with_path(p(76, 70, "code", &format!("{code} --type=renderer"), 900), code);
+    renderer.app = main.app.clone();
+    let s = snap(vec![main, host, pty, ra, bash, build, renderer], &[]);
+    let fs = run_rules(&s, &Config::default());
+    let f = find(&fs, "extension-host").expect("heavy extension host");
+    assert_eq!(f.frees_mb, 500 + 60 + 1400, "{f:?}");
+    assert!(f.title.starts_with("Visual Studio Code extensions"), "{}", f.title);
+    assert!(!f.detail.contains("window"), "no window count on Linux: {}", f.detail);
+    assert!(f.detail.contains("rust-analyzer 1.4 GB"), "{}", f.detail);
+    assert!(!f.pids.contains(&74) && !f.pids.contains(&75) && !f.pids.contains(&76));
+}
+
+#[test]
+fn linux_electron_apps_by_resources() {
+    let d = tmp("electron-linux");
+    let mut procs = Vec::new();
+    for (i, name) in ["slack", "discord", "gimp"].iter().enumerate() {
+        let dir = d.join(name);
+        std::fs::create_dir_all(dir.join("resources/app")).unwrap();
+        match *name {
+            "slack" => std::fs::write(dir.join("resources/app.asar"), "").unwrap(),
+            "discord" => std::fs::write(dir.join("resources/app/package.json"), "{}").unwrap(),
+            _ => {} // an empty resources/app is not Electron
+        }
+        let mut q = with_path(
+            p(90 + i as i32, 1, name, "", 1000),
+            &dir.join(name).to_string_lossy(),
+        );
+        q.app = name.to_string();
+        procs.push(q);
+    }
+    let fs = run_rules(&snap(procs, &[]), &Config::default());
+    std::fs::remove_dir_all(&d).unwrap();
+    let f = find(&fs, "electron").expect("electron summary");
+    assert_eq!(f.frees_mb, 2000);
+    assert!(
+        f.detail.contains("slack") && f.detail.contains("discord") && !f.detail.contains("gimp"),
+        "{}",
+        f.detail
+    );
+}
+
 // ---- rules.d ----------------------------------------------------------------------------
 
 #[test]

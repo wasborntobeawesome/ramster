@@ -353,16 +353,54 @@ pub(super) fn jetbrains(c: &Ctx) -> Vec<Finding> {
 
 // ---- VS Code-style editors: extension hosts -------------------------------------------
 
-/// The extension host runs in the "<App> Helper (Plugin)" process of VS Code and its forks.
+/// Executables of VS Code and its forks on Linux, where they have no helper bundles.
+const EDITOR_EXES: &[&str] = &[
+    "code",
+    "code-insiders",
+    "code-oss",
+    "codium",
+    "cursor",
+    "windsurf",
+];
+
+/// The process that runs an editor's extensions.
+///
+/// - macOS: the "<App> Helper (Plugin)" process of VS Code and its forks.
+/// - Linux: there are no helper binaries; the extension host is a Node utility
+///   process of the editor executable (`--type=extensionHost` before VS Code 1.78).
+///   The terminal's pty host is one too; its shells are cut off by `host_tree`.
 fn is_extension_host(p: &Proc) -> bool {
-    p.path.contains(" Helper (Plugin).app/Contents/MacOS/")
-        && !p.path.contains("Google Chrome")
-        && !p.path.contains("Brave Browser")
-        && !p.path.contains("Microsoft Edge")
+    if p.path.contains(" Helper (Plugin).app/Contents/MacOS/") {
+        return !p.path.contains("Google Chrome")
+            && !p.path.contains("Brave Browser")
+            && !p.path.contains("Microsoft Edge");
+    }
+    EDITOR_EXES.contains(&exe(p))
+        && (p.args.contains("--type=extensionHost")
+            || (p.args.contains("--type=utility") && p.args.contains("node.mojom.NodeService")))
+}
+
+/// What an extension host started, without terminals: a shell and whatever runs
+/// in it belong to the person (or agent) who typed the command, not to extensions.
+fn host_tree(s: &super::Snapshot, pid: i32) -> Vec<i32> {
+    let mut out = vec![pid];
+    let mut i = 0;
+    while i < out.len() && i < 4096 {
+        if let Some(kids) = s.children.get(&out[i]) {
+            let cur = out[i];
+            out.extend(
+                kids.iter()
+                    .copied()
+                    .filter(|&k| k != cur && !s.proc(k).is_some_and(probe::is_shell)),
+            );
+        }
+        i += 1;
+    }
+    out
 }
 
 pub(super) fn extension_hosts(c: &Ctx) -> Vec<Finding> {
-    // app → (host roots, all pids)
+    // app → (windows, all pids). Only macOS's plugin helper is one per window.
     let mut apps: HashMap<&str, (usize, Vec<i32>)> = HashMap::new();
     for p in c.s.procs.iter().filter(|p| is_extension_host(p)) {
         if c.s.proc(p.ppid).is_some_and(is_extension_host) {
@@ -372,8 +410,10 @@ pub(super) fn extension_hosts(c: &Ctx) -> Vec<Finding> {
             continue;
         };
         let e = apps.entry(app.as_str()).or_default();
-        e.0 += 1;
-        e.1.extend(c.s.tree(p.pid));
+        if p.path.contains(".app/Contents/") {
+            e.0 += 1;
+        }
+        e.1.extend(host_tree(c.s, p.pid));
     }
     let mut out: Vec<Finding> = apps
         .into_iter()
@@ -390,15 +430,19 @@ pub(super) fn extension_hosts(c: &Ctx) -> Vec<Finding> {
                 .map(|p| (child_label(p), p.footprint >> 20))
                 .collect();
             heavy.sort_by_key(|h| std::cmp::Reverse(h.1));
-            let mut detail = format!("{hosts} window(s)");
+            let mut parts = Vec::new();
+            if hosts > 0 {
+                parts.push(format!("{hosts} window(s)"));
+            }
             if !heavy.is_empty() {
                 let top: Vec<String> = heavy
                     .iter()
                     .take(3)
                     .map(|(n, m)| format!("{n} {}", fmt_mb(*m)))
                     .collect();
-                detail += &format!("; heaviest: {}", top.join(", "));
+                parts.push(format!("heaviest: {}", top.join(", ")));
             }
+            let detail = parts.join("; ");
             Some(Finding {
                 id: format!("extension-host:{}", slug(app)),
                 rule: "extension-host".into(),
@@ -600,18 +644,39 @@ pub fn is_electron_bundle(bundle: &str) -> bool {
         .exists()
 }
 
+/// Linux (and other non-bundle installs): Electron apps ship their code next to
+/// the executable as `resources/app.asar` (or an unpacked `resources/app`).
+pub fn is_electron_exe(path: &str) -> bool {
+    let Some(dir) = Path::new(path).parent().filter(|_| !path.is_empty()) else {
+        return false;
+    };
+    let res = dir.join("resources");
+    res.join("app.asar").is_file() || res.join("app/package.json").is_file()
+}
+
+/// Is this app group an Electron app? Looks at the bundle on macOS and at the
+/// executable's directory elsewhere.
+fn is_electron_group(c: &Ctx, g: &Group) -> bool {
+    let paths = || {
+        g.pids
+            .iter()
+            .filter_map(|&p| c.s.proc(p))
+            .map(|p| p.path.as_str())
+            .filter(|p| !p.is_empty())
+    };
+    match paths().find_map(bundle_of) {
+        Some(bundle) => is_electron_bundle(bundle),
+        // Helpers run the same executable; a few are enough.
+        None => paths().take(4).any(is_electron_exe),
+    }
+}
+
 pub(super) fn electron(c: &Ctx) -> Vec<Finding> {
     let apps: Vec<&Group> =
         c.s.groups
             .iter()
             .filter(|g| g.is_app && g.mb >= 300 && !SKIP_ELECTRON.contains(&g.name.as_str()))
-            .filter(|g| {
-                g.pids
-                    .iter()
-                    .filter_map(|&p| c.s.proc(p))
-                    .find_map(|p| bundle_of(&p.path))
-                    .is_some_and(is_electron_bundle)
-            })
+            .filter(|g| is_electron_group(c, g))
             .collect();
     let total: u64 = apps.iter().map(|g| g.mb).sum();
     if apps.len() < 2 || total < 1500 {
