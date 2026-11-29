@@ -819,6 +819,11 @@ const NEVER_QUIT: &[&str] = &[
     "Hotspot Shield",
 ];
 
+/// May ramster suggest quitting this app? (Not Finder, terminals, browsers, ...)
+pub fn may_suggest_quitting(app: &str) -> bool {
+    !NEVER_QUIT.contains(&app)
+}
+
 /// Apps a dedicated rule already handles better than "quit it".
 const OWN_RULE: &[&str] = &["Ollama", "LM Studio"];
 

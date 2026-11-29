@@ -41,6 +41,19 @@ pub struct Group {
     pub m: u32,
     pub c: u32,
     pub k: u16,
+    /// What it is, for habits: `KIND_APP`, `KIND_DEV`, or 0 for anything else
+    /// (system processes, agent sessions, plain process names).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub q: u8,
+}
+
+/// A desktop app ramster may suggest quitting.
+pub const KIND_APP: u8 = 1;
+/// A developer tool ramster has a rule to stop (build daemons, emulators, Docker, ...).
+pub const KIND_DEV: u8 = 2;
+
+fn is_zero(v: &u8) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -103,8 +116,10 @@ fn read_samples(r: impl BufRead, since: i64, f: &mut dyn FnMut(Sample)) {
     }
 }
 
-/// The day files that can contain samples after `since`, oldest first. Cost is
-/// bounded by the files on disk, however far back `since` is.
+/// The day files that can contain samples after `since`, oldest first; for a
+/// day in both forms the `.gz` comes first, since it holds the day's earlier
+/// part (see `compress_in`). Cost is bounded by the files on disk, however far
+/// back `since` is.
 fn day_files(dir: &Path, since: i64) -> Vec<PathBuf> {
     // One day of slack for time-zone/DST edges; names are YYYY-MM-DD so they sort.
     let first_day = local_date(since.saturating_sub(86_400).max(0));
@@ -118,7 +133,15 @@ fn day_files(dir: &Path, since: i64) -> Vec<PathBuf> {
             (day_of(&name)? >= first_day.as_str()).then(|| e.path())
         })
         .collect();
-    files.sort();
+    // (day, plain after gz)
+    files.sort_by_key(|f| {
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned());
+        let name = name.unwrap_or_default();
+        (
+            day_of(&name).unwrap_or("").to_string(),
+            !name.ends_with(".gz"),
+        )
+    });
     files
 }
 
@@ -395,6 +418,31 @@ mod tests {
         assert_eq!(times(&load_from(&dir, t + 30)), vec![t + 60]);
         // The date filter still skips gz days that can't contain newer samples.
         assert!(load_from(&dir, now_unix()).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn streaming_reads_a_split_day_in_order() {
+        // A compressed day plus a later write to a new plain file for it: the
+        // .gz holds the earlier samples, so it must come first when streaming.
+        let dir = temp_dir("hist-split");
+        let t = now_unix() - 2 * 86_400;
+        let name = format!("{}.ndjson", local_date(t));
+        let early = write_day(&dir, &name, &[t, t + 60, t + 120], 0);
+        assert!(
+            run(
+                Duration::from_secs(10),
+                gzip(),
+                &["-f", &early.to_string_lossy()]
+            )
+            .0
+        );
+        write_day(&dir, &name, &[t + 180], 0);
+        let mut got = Vec::new();
+        for f in day_files(&dir, t - 10) {
+            read_file(&f, t - 10, &mut |s| got.push(s.t));
+        }
+        assert_eq!(got, vec![t, t + 60, t + 120, t + 180]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

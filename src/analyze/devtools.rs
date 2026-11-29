@@ -366,37 +366,33 @@ const EDITOR_EXES: &[&str] = &[
 /// The process that runs an editor's extensions.
 ///
 /// - macOS: the "<App> Helper (Plugin)" process of VS Code and its forks.
-/// - Linux: there are no helper binaries; the extension host is a Node utility
-///   process of the editor executable (`--type=extensionHost` before VS Code 1.78).
-///   The terminal's pty host is one too; its shells are cut off by `host_tree`.
+/// - Linux: there are no helper binaries. Since VS Code 1.78 the extension host
+///   is a Node utility process of the editor executable, like its pty host, file
+///   watcher and shared process; only the extension host gets the inspector
+///   flags (`--inspect-port=0`, or `--inspect=` while debugging extensions) and
+///   `--experimental-network-inspection` in its execArgv, which Electron puts on
+///   the command line. Before 1.78 it was `--type=extensionHost`.
 fn is_extension_host(p: &Proc) -> bool {
     if p.path.contains(" Helper (Plugin).app/Contents/MacOS/") {
         return !p.path.contains("Google Chrome")
             && !p.path.contains("Brave Browser")
             && !p.path.contains("Microsoft Edge");
     }
-    EDITOR_EXES.contains(&exe(p))
-        && (p.args.contains("--type=extensionHost")
-            || (p.args.contains("--type=utility") && p.args.contains("node.mojom.NodeService")))
-}
-
-/// What an extension host started, without terminals: a shell and whatever runs
-/// in it belong to the person (or agent) who typed the command, not to extensions.
-fn host_tree(s: &super::Snapshot, pid: i32) -> Vec<i32> {
-    let mut out = vec![pid];
-    let mut i = 0;
-    while i < out.len() && i < 4096 {
-        if let Some(kids) = s.children.get(&out[i]) {
-            let cur = out[i];
-            out.extend(
-                kids.iter()
-                    .copied()
-                    .filter(|&k| k != cur && !s.proc(k).is_some_and(probe::is_shell)),
-            );
-        }
-        i += 1;
+    if !EDITOR_EXES.contains(&exe(p)) {
+        return false;
     }
-    out
+    let a = p.args.as_str();
+    a.contains("--type=extensionHost")
+        || (a.contains("--type=utility")
+            && a.contains("node.mojom.NodeService")
+            && [
+                "--inspect-port=",
+                "--inspect=",
+                "--inspect-brk=",
+                "--experimental-network-inspection",
+            ]
+            .iter()
+            .any(|flag| a.contains(flag)))
 }
 
 pub(super) fn extension_hosts(c: &Ctx) -> Vec<Finding> {
@@ -413,7 +409,7 @@ pub(super) fn extension_hosts(c: &Ctx) -> Vec<Finding> {
         if p.path.contains(".app/Contents/") {
             e.0 += 1;
         }
-        e.1.extend(host_tree(c.s, p.pid));
+        e.1.extend(c.s.tree(p.pid));
     }
     let mut out: Vec<Finding> = apps
         .into_iter()

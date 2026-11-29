@@ -10,7 +10,8 @@ use std::path::PathBuf;
 
 use super::rules::Finding;
 use super::Snapshot;
-use crate::history::{self, Sample};
+use crate::config::Config;
+use crate::history::{self, Sample, KIND_APP};
 use crate::util::{fmt_mb, local, now_unix};
 
 /// Idle below this CPU (permille of one core), as in the report.
@@ -40,6 +41,9 @@ pub struct Habit {
     pub days: u32,
     /// Average memory then.
     pub avg_mb: u64,
+    /// `history::KIND_APP` or `KIND_DEV`.
+    #[serde(default)]
+    pub kind: u8,
     /// The habit in a sentence.
     #[serde(default)]
     pub text: String,
@@ -103,7 +107,8 @@ struct Hour {
 /// through it without holding them).
 #[derive(Default)]
 pub struct Learner {
-    apps: HashMap<String, Vec<Hour>>,
+    /// app → (kind, per-hour stats)
+    apps: HashMap<String, (u8, Vec<Hour>)>,
     prev_t: i64,
 }
 
@@ -122,11 +127,15 @@ impl Learner {
         self.prev_t = s.t;
         let (y, m, d, h, _) = local(s.t);
         let day = y as u32 * 10_000 + m * 100 + d;
-        for g in s.g.iter().filter(|g| g.m >= TRACK_MB) {
-            let hours = self
+        // Only what you could stop or quit: no habits about system processes,
+        // agent sessions or unnamed processes (history from before kinds were
+        // recorded has none, so it teaches nothing).
+        for g in s.g.iter().filter(|g| g.m >= TRACK_MB && g.q != 0) {
+            let (kind, hours) = self
                 .apps
                 .entry(g.n.clone())
-                .or_insert_with(|| vec![Hour::default(); 24]);
+                .or_insert_with(|| (g.q, vec![Hour::default(); 24]));
+            *kind = g.q;
             let x = &mut hours[h as usize];
             x.present += dt;
             x.mb_min += g.m as f64 * dt;
@@ -142,7 +151,7 @@ impl Learner {
         let mut out: Vec<Habit> = self
             .apps
             .into_iter()
-            .filter_map(|(app, hours)| habit_of(app, &hours))
+            .filter_map(|(app, (kind, hours))| habit_of(app, kind, &hours))
             .collect();
         out.sort_by(|a, b| b.avg_mb.cmp(&a.avg_mb).then(a.app.cmp(&b.app)));
         out
@@ -153,7 +162,7 @@ fn idle_hour(h: &Hour) -> bool {
     h.days.len() >= MIN_DAYS && h.present >= MIN_MINUTES && h.idle / h.present >= IDLE_SHARE
 }
 
-fn habit_of(app: String, hours: &[Hour]) -> Option<Habit> {
+fn habit_of(app: String, kind: u8, hours: &[Hour]) -> Option<Habit> {
     let ok: Vec<bool> = hours.iter().map(idle_hour).collect();
     // Hours with enough data to judge; when every one of them is idle, the app
     // is idle whenever it runs, which is not about the time of day.
@@ -195,6 +204,7 @@ fn habit_of(app: String, hours: &[Hour]) -> Option<Habit> {
         idle_percent: (run.iter().map(|h| h.idle).sum::<f64>() / present * 1000.0).round() / 10.0,
         days: days.len() as u32,
         avg_mb,
+        kind,
         text: String::new(),
     };
     h.text = h.text();
@@ -236,6 +246,18 @@ pub fn save_cached(habits: &[Habit]) -> std::io::Result<()> {
     std::fs::rename(tmp, cache_path())
 }
 
+/// May ramster bring this habit up? Never for anything `never_touch` matches
+/// (the app's name, or `names`: its processes' names and command lines), and
+/// for apps only those in `quit_candidates` when that list is set.
+pub fn allowed(h: &Habit, cfg: &Config, names: &[&str]) -> bool {
+    let mut fields = vec![h.app.as_str()];
+    fields.extend_from_slice(names);
+    !cfg.protected(&fields)
+        && (h.kind != KIND_APP
+            || cfg.quit_candidates.is_empty()
+            || cfg.quit_candidates.contains(&h.app))
+}
+
 /// Habits that cover this hour, by app (all-day ones excluded: there is no
 /// "right time" for those, and the report already calls them forgotten).
 pub fn due(habits: &[Habit], hour: u32) -> impl Iterator<Item = &Habit> {
@@ -265,7 +287,7 @@ pub fn annotate(fs: &mut [Finding], s: &Snapshot, habits: &[Habit], hour: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::{Group, Sys};
+    use crate::history::{Group, Sys, KIND_APP, KIND_DEV};
 
     /// Local unix time for `day` days after a fixed date at `hour:min`.
     fn at(day: i64, hour: u32, min: u32) -> i64 {
@@ -286,6 +308,8 @@ mod tests {
                     m,
                     c,
                     k: 1,
+                    // "kernel_task" stands for what isn't an app or dev tool.
+                    q: if n == "kernel_task" { 0 } else { KIND_APP },
                 })
                 .collect(),
             ..Default::default()
@@ -309,6 +333,7 @@ mod tests {
                         ("Slack", 600, 2),
                         ("Tool", 900, tool),
                         ("Tiny", 100, 0),
+                        ("kernel_task", 2000, 0),
                     ],
                 ));
             }
@@ -403,6 +428,7 @@ mod tests {
             idle_percent: 95.0,
             days: 4,
             avg_mb: 3000,
+            kind: KIND_DEV,
             text: String::new(),
         };
         let mk = || {
@@ -421,5 +447,34 @@ mod tests {
         let mut noon = mk();
         annotate(&mut noon, &s, &[h], 12);
         assert_eq!(noon[0].detail, "up 2d");
+    }
+
+    #[test]
+    fn never_touch_and_quit_candidates_are_respected() {
+        let h = |app: &str, kind| Habit {
+            app: app.into(),
+            from_hour: 19,
+            to_hour: 24,
+            idle_percent: 95.0,
+            days: 4,
+            avg_mb: 3000,
+            kind,
+            text: String::new(),
+        };
+        let mut cfg = Config::default();
+        assert!(allowed(&h("Docker", KIND_DEV), &cfg, &[]));
+        cfg.never_touch = vec!["docker".into()];
+        assert!(!allowed(&h("Docker", KIND_DEV), &cfg, &[]));
+        // Matched through a process command line too.
+        cfg.never_touch = vec!["pixel_7".into()];
+        let emu = h("Android emulator", KIND_DEV);
+        assert!(!allowed(&emu, &cfg, &["qemu-system-aarch64 -avd Pixel_7"]));
+        assert!(allowed(&emu, &cfg, &["qemu-system-aarch64 -avd Pixel_9"]));
+        // quit_candidates limits apps, not dev tools.
+        cfg.never_touch.clear();
+        cfg.quit_candidates = vec!["Slack".into()];
+        assert!(allowed(&h("Slack", KIND_APP), &cfg, &[]));
+        assert!(!allowed(&h("Figma", KIND_APP), &cfg, &[]));
+        assert!(allowed(&emu, &cfg, &[]));
     }
 }

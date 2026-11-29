@@ -72,13 +72,15 @@ proc-janitor's grace period (we require 2 min of age).
   systemd user service for the sampler, `notify-send` notifications, SIGTERM instead of AppleScript quit.
   Static musl binaries for x86_64 and arm64 in releases; CI runs on Linux too.
   Electron apps (by `resources/app.asar`) and VS Code-style extension hosts (the editor's Node utility
-  process, terminals excluded) are detected on Linux too.
+  process with the inspector flags in its execArgv) are detected on Linux too. Not verified against a live
+  Linux VS Code yet: check `/proc/<pid>/cmdline` of its utility processes.
 - Windows backend (working set / private bytes, `taskkill`), lower priority
 
 ### v0.4: smarter (done)
 - Habits (`analyze/habits.rs`): per app and local hour, how often it sat idle while running; the longest run of
   hours idle ≥85% of the time on ≥3 days becomes a habit ("the emulator is usually idle after 19:00"). The
-  daemon streams the whole history through the learner every 6 h (no samples held, footprint stays ~4 MB),
+  daemon streams the whole history through the learner every 6 h on a background thread (no samples held,
+  footprint stays ~4 MB), learning only apps and dev tools (samples record each group's kind),
   caches `habits.json`, and notifies once a day per app when it is idle again in its hours. `suggest` notes
   the habit on matching findings; `report` lists them. Not yet: weekday vs weekend patterns.
 - Per-agent accounting (`analyze/agents.rs`): each agent CLI's process tree (MCP servers, language servers,

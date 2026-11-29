@@ -153,6 +153,7 @@ fn ollama_app_is_not_an_idle_app() {
                     m: 900,
                     c: 0,
                     k: 1,
+                    q: 0,
                 }],
                 ..Default::default()
             })
@@ -453,32 +454,50 @@ fn electron_apps_are_summed() {
 }
 
 #[test]
-fn linux_extension_host_skips_terminals() {
+fn linux_extension_host_is_told_apart() {
     let code = "/usr/share/code/code";
-    let mut main = with_path(p(70, 1, "code", "/usr/share/code/code", 300), code);
-    main.app = "Visual Studio Code".into();
+    let vsc = |pid, ppid, args: &str, mb| {
+        let mut q = with_path(p(pid, ppid, "code", &format!("{code} {args}"), mb), code);
+        q.app = "Visual Studio Code".into();
+        q
+    };
     let node = "--type=utility --utility-sub-type=node.mojom.NodeService --lang=en-US";
-    let mut host = with_path(p(71, 70, "code", &format!("{code} {node}"), 500), code);
-    host.app = main.app.clone();
-    let mut pty = with_path(p(72, 70, "code", &format!("{code} {node}"), 60), code);
-    pty.app = main.app.clone();
+    let main = vsc(70, 1, "", 300);
+    let host = vsc(
+        71,
+        70,
+        &format!("{node} --dns-result-order=ipv4first --experimental-network-inspection --inspect-port=0"),
+        500,
+    );
+    // Other Node utility processes: pty host, file watcher, shared process.
+    let pty = vsc(72, 70, node, 60);
+    let watcher = vsc(77, 70, node, 900);
     let ra = with_path(
         p(73, 71, "rust-analyzer", "rust-analyzer", 1400),
         "/home/u/.vscode/extensions/rust-lang/server/rust-analyzer",
     );
-    // The integrated terminal: a shell and a heavy build typed by a person.
+    // An extension starting its server through a shell: still the extension's.
+    let sh = with_path(
+        p(78, 71, "sh", "/bin/sh -c java -jar jdtls.jar", 1),
+        "/bin/sh",
+    );
+    let jdtls = p(79, 78, "java", "java -jar jdtls.jar", 600);
+    // The integrated terminal (under the pty host): typed by a person.
     let bash = with_path(p(74, 72, "bash", "bash", 5), "/usr/bin/bash");
     let build = p(75, 74, "java", "java -jar build.jar", 3000);
-    // A renderer is not an extension host.
-    let mut renderer = with_path(
-        p(76, 70, "code", &format!("{code} --type=renderer"), 900),
-        code,
+    let renderer = vsc(76, 70, "--type=renderer", 900);
+    let s = snap(
+        vec![
+            main, host, pty, watcher, ra, sh, jdtls, bash, build, renderer,
+        ],
+        &[],
     );
-    renderer.app = main.app.clone();
-    let s = snap(vec![main, host, pty, ra, bash, build, renderer], &[]);
     let fs = run_rules(&s, &Config::default());
     let f = find(&fs, "extension-host").expect("heavy extension host");
-    assert_eq!(f.frees_mb, 500 + 60 + 1400, "{f:?}");
+    assert_eq!(f.frees_mb, 500 + 1400 + 1 + 600, "{f:?}");
+    let mut pids = f.pids.clone();
+    pids.sort();
+    assert_eq!(pids, [71, 73, 78, 79]);
     assert!(
         f.title.starts_with("Visual Studio Code extensions"),
         "{}",
@@ -490,7 +509,36 @@ fn linux_extension_host_skips_terminals() {
         f.detail
     );
     assert!(f.detail.contains("rust-analyzer 1.4 GB"), "{}", f.detail);
-    assert!(!f.pids.contains(&74) && !f.pids.contains(&75) && !f.pids.contains(&76));
+}
+
+#[test]
+fn macos_extension_servers_started_through_a_shell_count() {
+    let app = "/Applications/Visual Studio Code.app/Contents/MacOS/Electron";
+    let host = "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)";
+    let main = with_path(p(60, 1, "Electron", "", 300), app);
+    let h = with_path(
+        p(
+            61,
+            60,
+            "Code Helper (Pl",
+            "Code Helper (Plugin) --type=utility",
+            400,
+        ),
+        host,
+    );
+    let sh = with_path(
+        p(62, 61, "sh", "/bin/sh -c java -jar jdtls.jar", 1),
+        "/bin/sh",
+    );
+    let java = p(63, 62, "java", "java -jar jdtls.jar", 1500);
+    let fs = run_rules(&snap(vec![main, h, sh, java], &[]), &Config::default());
+    let f = find(&fs, "extension-host").expect("extension host with its server");
+    assert_eq!(f.frees_mb, 1901);
+    assert!(
+        f.detail.contains("1 window(s)") && f.detail.contains("java 1.5 GB"),
+        "{}",
+        f.detail
+    );
 }
 
 #[test]

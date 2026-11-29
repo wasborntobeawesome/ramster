@@ -227,8 +227,9 @@ fn advise(r: &Report) -> Vec<String> {
             "Memory pressure was elevated {elevated:.0}% of the time: macOS was compressing and swapping instead of running your work. That is the slowdown you feel."
         ));
     }
-    let total_gb = r.total_gb.max(1.0);
-    if r.peak_agents_gb >= total_gb * 0.25 && r.peak_agent_sessions >= 2 {
+    // Samples without the RAM size (`tot` 0) can't say what share was used.
+    let total_gb = r.total_gb;
+    if total_gb > 0.0 && r.peak_agents_gb >= total_gb * 0.25 && r.peak_agent_sessions >= 2 {
         out.push(format!(
             "Up to {} AI agent sessions ran at once, holding {:.1} GB ({:.0}% of RAM) with their MCP servers and tools. Archive finished sessions, and let agents call memory_check before heavy builds (`ramster setup`) so they wait for headroom instead of piling up.",
             r.peak_agent_sessions,
@@ -277,6 +278,7 @@ mod tests {
             m,
             c: 0,
             k,
+            q: 0,
         }
     }
 
@@ -314,6 +316,24 @@ mod tests {
         // 4.1 GB of 16 GB at the peak: worth a word.
         assert!(
             r.advice.iter().any(|a| a.contains("3 AI agent sessions")),
+            "{:?}",
+            r.advice
+        );
+    }
+
+    #[test]
+    fn no_share_of_unknown_ram() {
+        let samples: Vec<Sample> = (0..10)
+            .map(|i| Sample {
+                t: 1_800_000_000 + i * 60,
+                a: vec![ws("shop/lisbon", 3000, 2)],
+                ..Default::default()
+            })
+            .collect();
+        let r = build(&samples);
+        assert_eq!(r.peak_agent_sessions, 2);
+        assert!(
+            r.advice.iter().all(|a| !a.contains("of RAM")),
             "{:?}",
             r.advice
         );

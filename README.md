@@ -180,11 +180,14 @@ Before starting memory-heavy work (Gradle/Xcode builds, emulators, Docker, big t
   gzipped (`.ndjson.gz`, ~14× smaller) with the system `gzip`; ramster reads both forms.
 - Under sustained pressure it shows a notification with the biggest reclaimable items (at most every 30 min).
 - With `"auto_free_safe": true` it frees `safe` items on its own while pressure stays at warning or worse.
-- Every 6 hours it learns habits from the whole history and caches them in `~/.ramster/habits.json`: for
-  each app, the longest stretch of hours in which it sat idle at least 85% of the time it ran, on 3 or more
-  days, holding 500 MB or more. When such an app is idle again during its hours and holds over 1 GB, it
-  notifies you once that day with the command that frees it (`"habit_hints": false` turns this off).
-  `ramster suggest` adds "usually idle after 19:00 on your days" to matching findings.
+- Every 6 hours, on a background thread, it learns habits from the whole history and caches them in
+  `~/.ramster/habits.json`: for each app you could quit and each dev tool ramster can stop (not system
+  processes or agent sessions), the longest stretch of hours in which it sat idle at least 85% of the time
+  it ran, on 3 or more days, holding 500 MB or more. When such an app is idle again during its hours and
+  holds over 1 GB, it notifies you once that day with the command that frees it. `never_touch` and
+  `quit_candidates` apply; `"habit_hints": false` turns this off. `ramster suggest` adds "usually idle
+  after 19:00 on your days" to matching findings. History recorded before v0.4 doesn't say which groups
+  are apps, so habits start after 3 days of new samples.
 - It also records memory per agent workspace, for the report's "AI agent sessions" section.
 
 `~/.ramster/config.json`:
@@ -266,8 +269,8 @@ On Linux, everything comes from `/proc` and `/sys`, without subprocesses:
   (`/proc/pressure/memory`) for pressure: warning when tasks stall on memory more than ~5% of the last
   minute, critical when everything stalls. Without PSI, available memory below 15% / 5%.
 - **Electron and editors**: Electron apps are recognised by `resources/app.asar` next to their executable;
-  the extension host of VS Code and its forks is the editor's Node utility process (terminal shells below it,
-  and what runs in them, are not counted as extensions).
+  the extension host of VS Code and its forks is the editor's Node utility process that carries the inspector
+  flags (`--inspect-port=0`); its pty host, file watcher and shared process don't, and aren't counted.
 
 Processes owned by other users (root daemons, WindowServer) show up in the system totals but not per process,
 unless you run ramster as root.

@@ -214,10 +214,21 @@ fn annotate_habits(fs: &mut [Finding], s: &Snapshot) {
     }
 }
 
-/// The behaviour report for `samples`, plus habits learned over all history.
+/// The behaviour report for `samples`, plus habits learned over all history:
+/// the daemon's cache when it is fresh, else learned now (reads every day file).
 pub fn report_with_habits(samples: &[history::Sample], cfg: &Config) -> report::Report {
     let mut r = report::build(samples);
-    r.habits = habits::learn_from_history(cfg.retention_days);
+    let fresh = std::fs::metadata(habits::cache_path())
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(12 * 3600));
+    r.habits = if fresh {
+        habits::load_cached()
+    } else {
+        habits::learn_from_history(cfg.retention_days)
+    };
+    r.habits.retain(|h| habits::allowed(h, cfg, &[]));
     r
 }
 
