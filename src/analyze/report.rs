@@ -21,6 +21,18 @@ pub struct AppUsage {
     pub idle_gb_hours: f64,
 }
 
+/// AI agent sessions in one workspace over the window.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AgentUsage {
+    pub workspace: String,
+    /// Average while any session ran there.
+    pub avg_mb: u64,
+    pub peak_mb: u64,
+    /// Hours with at least one session running.
+    pub active_hours: f64,
+    pub peak_sessions: u32,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub from: i64,
@@ -41,6 +53,16 @@ pub struct Report {
     pub apps: Vec<AppUsage>,
     /// By idle GB·h.
     pub forgotten: Vec<AppUsage>,
+    /// Most AI agent sessions running at once, and their memory then.
+    pub peak_agent_sessions: u32,
+    pub peak_agents_gb: f64,
+    /// Average memory of all agent sessions while any ran.
+    pub avg_agents_gb: f64,
+    /// Per workspace, by average memory.
+    pub agents: Vec<AgentUsage>,
+    /// When apps usually sit idle, learned over the whole history (filled in by
+    /// the caller: `build` only sees the report's window).
+    pub habits: Vec<super::habits::Habit>,
     pub advice: Vec<String>,
 }
 
@@ -64,6 +86,9 @@ pub fn build(samples: &[Sample]) -> Report {
     r.samples = samples.len();
 
     let mut apps: HashMap<&str, Acc> = HashMap::new();
+    // workspace → (mb·min, minutes, peak mb, peak sessions)
+    let mut agents: HashMap<&str, (f64, f64, u64, u32)> = HashMap::new();
+    let (mut agents_mb_min, mut agents_min) = (0.0, 0.0);
     let (mut total, mut used, mut comp, mut warn, mut crit) = (0.0, 0.0, 0.0, 0.0, 0.0);
     let mut hour_n = [0f64; 24];
     let mut hour_warn = [0f64; 24];
@@ -91,6 +116,26 @@ pub fn build(samples: &[Sample]) -> Report {
         } else if s.s.pr >= 2 {
             warn += dt;
             hour_warn[h] += 1.0;
+        }
+        if !s.a.is_empty() {
+            let (n, mb) =
+                s.a.iter()
+                    .fold((0u32, 0u64), |(n, mb), w| (n + w.k as u32, mb + w.m as u64));
+            if n > r.peak_agent_sessions
+                || (n == r.peak_agent_sessions && mb as f64 / 1024.0 > r.peak_agents_gb)
+            {
+                r.peak_agent_sessions = n;
+                r.peak_agents_gb = mb as f64 / 1024.0;
+            }
+            agents_mb_min += mb as f64 * dt;
+            agents_min += dt;
+            for w in &s.a {
+                let a = agents.entry(w.n.as_str()).or_default();
+                a.0 += w.m as f64 * dt;
+                a.1 += dt;
+                a.2 = a.2.max(w.m as u64);
+                a.3 = a.3.max(w.k as u32);
+            }
         }
         for g in &s.g {
             let a = apps.entry(g.n.as_str()).or_default();
@@ -140,6 +185,22 @@ pub fn build(samples: &[Sample]) -> Report {
     r.forgotten
         .sort_by(|a, b| b.idle_gb_hours.total_cmp(&a.idle_gb_hours));
     r.apps.truncate(15);
+    if agents_min > 0.0 {
+        r.avg_agents_gb = agents_mb_min / agents_min / 1024.0;
+    }
+    r.agents = agents
+        .into_iter()
+        .map(|(name, (mb_min, min, peak, n))| AgentUsage {
+            workspace: name.to_string(),
+            avg_mb: (mb_min / min) as u64,
+            peak_mb: peak,
+            active_hours: min / 60.0,
+            peak_sessions: n,
+        })
+        .collect();
+    r.agents
+        .sort_by(|a, b| b.avg_mb.cmp(&a.avg_mb).then(a.workspace.cmp(&b.workspace)));
+    r.agents.truncate(10);
     r.advice = advise(&r);
     r
 }
@@ -164,6 +225,16 @@ fn advise(r: &Report) -> Vec<String> {
     if elevated >= 10.0 {
         out.push(format!(
             "Memory pressure was elevated {elevated:.0}% of the time: macOS was compressing and swapping instead of running your work. That is the slowdown you feel."
+        ));
+    }
+    // Samples without the RAM size (`tot` 0) can't say what share was used.
+    let total_gb = r.total_gb;
+    if total_gb > 0.0 && r.peak_agents_gb >= total_gb * 0.25 && r.peak_agent_sessions >= 2 {
+        out.push(format!(
+            "Up to {} AI agent sessions ran at once, holding {:.1} GB ({:.0}% of RAM) with their MCP servers and tools. Archive finished sessions, and let agents call memory_check before heavy builds (`ramster setup`) so they wait for headroom instead of piling up.",
+            r.peak_agent_sessions,
+            r.peak_agents_gb,
+            r.peak_agents_gb / total_gb * 100.0
         ));
     }
     let mut seen: Vec<&str> = Vec::new();
@@ -194,4 +265,77 @@ fn advise(r: &Report) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{Group, Sys};
+
+    fn ws(n: &str, m: u32, k: u16) -> Group {
+        Group {
+            n: n.into(),
+            m,
+            c: 0,
+            k,
+            q: 0,
+        }
+    }
+
+    #[test]
+    fn agent_sessions_per_workspace() {
+        let t0 = 1_800_000_000;
+        let samples: Vec<Sample> = (0..120)
+            .map(|i| Sample {
+                t: t0 + i * 60,
+                s: Sys {
+                    tot: 16 * 1024,
+                    ..Default::default()
+                },
+                a: match i {
+                    // First hour: two workspaces, three sessions; then one.
+                    0..60 => vec![ws("shop/lisbon", 3000, 2), ws("api/oslo", 1200, 1)],
+                    _ => vec![ws("shop/lisbon", 1000, 1)],
+                },
+                ..Default::default()
+            })
+            .collect();
+        let r = build(&samples);
+        assert_eq!(r.peak_agent_sessions, 3);
+        assert!((r.peak_agents_gb - 4200.0 / 1024.0).abs() < 1e-9);
+        let got: Vec<(&str, u64, u64, u32)> = r
+            .agents
+            .iter()
+            .map(|a| (a.workspace.as_str(), a.avg_mb, a.peak_mb, a.peak_sessions))
+            .collect();
+        assert_eq!(
+            got,
+            [("shop/lisbon", 2000, 3000, 2), ("api/oslo", 1200, 1200, 1)]
+        );
+        assert!((r.agents[1].active_hours - 1.0).abs() < 0.02);
+        // 4.1 GB of 16 GB at the peak: worth a word.
+        assert!(
+            r.advice.iter().any(|a| a.contains("3 AI agent sessions")),
+            "{:?}",
+            r.advice
+        );
+    }
+
+    #[test]
+    fn no_share_of_unknown_ram() {
+        let samples: Vec<Sample> = (0..10)
+            .map(|i| Sample {
+                t: 1_800_000_000 + i * 60,
+                a: vec![ws("shop/lisbon", 3000, 2)],
+                ..Default::default()
+            })
+            .collect();
+        let r = build(&samples);
+        assert_eq!(r.peak_agent_sessions, 2);
+        assert!(
+            r.advice.iter().all(|a| !a.contains("of RAM")),
+            "{:?}",
+            r.advice
+        );
+    }
 }

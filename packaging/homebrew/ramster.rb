@@ -14,15 +14,15 @@
 class Ramster < Formula
   desc "See what is eating your RAM, free it safely, and let your AI agents do it too"
   homepage "https://github.com/wasborntobeawesome/ramster"
-  url "https://github.com/wasborntobeawesome/ramster/releases/download/v0.1.0/ramster-0.1.0-macos-universal.tar.gz"
-  sha256 "REPLACE_WITH_SHA256_OF_ramster-0.1.0-macos-universal.tar.gz"
+  url "https://github.com/wasborntobeawesome/ramster/releases/download/v0.4.0/ramster-0.4.0-macos-universal.tar.gz"
+  sha256 "REPLACE_WITH_SHA256_OF_ramster-0.4.0-macos-universal.tar.gz"
   license "MIT"
 
   depends_on :macos
 
   resource "app" do
-    url "https://github.com/wasborntobeawesome/ramster/releases/download/v0.1.0/ramster-0.1.0.app.zip"
-    sha256 "REPLACE_WITH_SHA256_OF_ramster-0.1.0.app.zip"
+    url "https://github.com/wasborntobeawesome/ramster/releases/download/v0.4.0/ramster-0.4.0.app.zip"
+    sha256 "REPLACE_WITH_SHA256_OF_ramster-0.4.0.app.zip"
   end
 
   def install

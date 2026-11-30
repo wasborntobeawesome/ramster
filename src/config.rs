@@ -18,6 +18,9 @@ pub struct Config {
     pub notify: bool,
     /// Let the daemon free "safe" findings by itself under pressure.
     pub auto_free_safe: bool,
+    /// Notify when an app you usually leave idle at this hour is idle again
+    /// (learned from history; at most once per app a day). Needs `notify`.
+    pub habit_hints: bool,
     /// Never suggest anything whose app, name or command line contains one of these.
     pub never_touch: Vec<String>,
     /// GUI apps ramster may suggest quitting when idle; empty = any not built-in excluded.
@@ -39,6 +42,7 @@ impl Default for Config {
             idle_minutes: 20,
             notify: true,
             auto_free_safe: false,
+            habit_hints: true,
             never_touch: Vec::new(),
             quit_candidates: Vec::new(),
             custom_rules: Vec::new(),

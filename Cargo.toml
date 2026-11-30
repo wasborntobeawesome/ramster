@@ -1,6 +1,6 @@
 [package]
 name = "ramster"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 description = "See what is eating your RAM, free it safely, and let your AI agents do it too"
 license = "MIT"

@@ -288,12 +288,14 @@ fn report_finds_forgotten_apps() {
                     m: 7000,
                     c: 2,
                     k: 1,
+                    q: 0,
                 }, // idle all along
                 HGroup {
                     n: "Safari".into(),
                     m: 4000,
                     c: 300,
                     k: 30,
+                    q: 0,
                 }, // in use
             ],
             ..Default::default()
@@ -613,6 +615,7 @@ fn quit_findings_record_identity() {
                     m: 1200,
                     c: 0,
                     k: 2,
+                    q: 0,
                 }],
                 ..Default::default()
             })

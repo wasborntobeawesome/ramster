@@ -4,14 +4,18 @@
 //! Built to stay tiny: one thread, no subprocesses on the hot path, and a slim
 //! copy of the previous sample (no command lines) kept between ticks.
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::analyze::rules::{self, SAFE};
-use crate::analyze::{act, cpu_between, dev_kind, is_system_path, Snapshot};
+use crate::analyze::{
+    act, agents, cpu_between, dev_kind, habits, is_dev_group, is_system_path, Group as AppGroup,
+    Snapshot,
+};
 use crate::config::{self, Config};
-use crate::history::{self, Group, ProcRec, Sample, Sys};
+use crate::history::{self, Group, ProcRec, Sample, Sys, KIND_APP, KIND_DEV};
 use crate::probe::{self, Proc};
-use crate::util::{fmt_mb, now_unix, run, uid};
+use crate::util::{fmt_mb, local_date, local_hour, now_unix, run, uid};
 
 #[cfg(target_os = "macos")]
 const LABEL: &str = "dev.ramster.daemon";
@@ -26,6 +30,10 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
     let mut prev: Option<(Vec<Proc>, Instant)> = None;
     let (mut last_notify, mut last_auto, mut last_prune) = (0i64, 0i64, 0i64);
     let mut warn_streak = 0;
+    // What was learned last time, until the first relearn finishes.
+    let mut learned: Vec<habits::Habit> = habits::load_cached();
+    let mut relearn: Option<mpsc::Receiver<Vec<habits::Habit>>> = None;
+    let mut hints = Hints::default();
     logf(&format!(
         "daemon started: interval {}s, history in {}",
         cfg.interval_sec,
@@ -49,15 +57,48 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
             };
             if warn_streak >= 2 {
                 react(&cfg, &mut snap, &mut last_notify, &mut last_auto);
+            } else if cfg.notify && cfg.habit_hints {
+                hints.check(&cfg, &mut snap, &learned, &mut last_notify);
             }
         }
-        if now_unix() - last_prune > 6 * 3600 {
-            history::prune(cfg.retention_days);
+        if let Some(rx) = &relearn {
+            match rx.try_recv() {
+                Ok(h) => (learned, relearn) = (h, None),
+                Err(mpsc::TryRecvError::Disconnected) => relearn = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if now_unix() - last_prune > 6 * 3600 && relearn.is_none() {
+            relearn = Some(housekeeping(cfg.retention_days));
             last_prune = now_unix();
         }
         prev = Some((slim_copy, now));
         std::thread::sleep(interval);
     }
+}
+
+/// Compress and prune history, then relearn habits from all of it, on a
+/// background thread: reading days of history takes seconds, and sampling
+/// must not pause for it. The habits arrive on the returned channel.
+fn housekeeping(retention_days: u32) -> mpsc::Receiver<Vec<habits::Habit>> {
+    let (tx, rx) = mpsc::channel();
+    let work = move || {
+        history::prune(retention_days);
+        // Streamed through the learner, so it stays small.
+        let learned = habits::learn_from_history(retention_days);
+        if let Err(e) = habits::save_cached(&learned) {
+            logf(&format!("write habits: {e}"));
+        }
+        let _ = tx.send(learned);
+    };
+    let spawned = std::thread::Builder::new()
+        .name("housekeeping".into())
+        .stack_size(512 << 10)
+        .spawn(work);
+    if let Err(e) = spawned {
+        logf(&format!("housekeeping thread: {e}")); // retried in 6 h
+    }
+    rx
 }
 
 /// Only what CPU deltas need.
@@ -71,6 +112,27 @@ pub fn slim(ps: &[Proc]) -> Vec<Proc> {
             ..Default::default()
         })
         .collect()
+}
+
+/// What a group is, for habits: something you could stop or quit, or not.
+fn kind_of(s: &Snapshot, g: &AppGroup) -> u8 {
+    if is_dev_group(&g.name) {
+        return KIND_DEV;
+    }
+    // Finder, the Dock and other OS parts are bundles under /System/Library;
+    // Apple's own apps (Mail, Notes) under /System/Applications are fine. Only
+    // the bundle counts: apps run helpers from /usr/bin too.
+    let os_part = g
+        .pids
+        .iter()
+        .filter_map(|&p| s.proc(p))
+        .find(|p| p.path.contains(".app/Contents/"))
+        .is_some_and(|p| p.path.starts_with("/System/Library/"));
+    if g.is_app && !os_part && rules::may_suggest_quitting(&g.name) {
+        KIND_APP
+    } else {
+        0
+    }
 }
 
 pub fn to_sample(s: &Snapshot) -> Sample {
@@ -93,6 +155,23 @@ pub fn to_sample(s: &Snapshot) -> Sample {
             m: g.mb as u32,
             c: (g.cpu_percent.max(0.0) * 10.0) as u32,
             k: g.procs.min(u16::MAX as usize) as u16,
+            q: kind_of(s, g),
+        });
+    }
+    // Agent sessions per workspace, for the report. Workspace names come from
+    // each session's cwd: one syscall per session.
+    for w in agents::account(s, None)
+        .workspaces
+        .iter()
+        .filter(|w| w.mb >= 20)
+        .take(30)
+    {
+        smp.a.push(Group {
+            n: w.name.clone(),
+            m: w.mb as u32,
+            c: (w.cpu_percent.max(0.0) * 10.0) as u32,
+            k: w.sessions.min(u16::MAX as usize) as u16,
+            q: 0,
         });
     }
     // Only what idle detection needs: big processes, dev daemons, and detached
@@ -181,6 +260,84 @@ fn react(cfg: &Config, snap: &mut Snapshot, last_notify: &mut i64, last_auto: &m
         ),
         &format!("{}. Run: ramster free", top.join(", ")),
     );
+}
+
+// ---- habit hints -------------------------------------------------------------
+
+/// "The Android emulator is usually idle by now": when an app is idle at an
+/// hour it usually sits idle, say so once a day, with the command that frees it.
+#[derive(Default)]
+struct Hints {
+    last_check: i64,
+    /// app → local date it was last mentioned.
+    told: std::collections::HashMap<String, String>,
+}
+
+impl Hints {
+    fn check(
+        &mut self,
+        cfg: &Config,
+        snap: &mut Snapshot,
+        learned: &[habits::Habit],
+        last_notify: &mut i64,
+    ) {
+        let now = now_unix();
+        if now - self.last_check < 900 || now - *last_notify < 1800 {
+            return;
+        }
+        self.last_check = now;
+        let today = local_date(now);
+        let due: Vec<&habits::Habit> = habits::due(learned, local_hour(now) as u32)
+            .filter(|h| self.told.get(&h.app) != Some(&today))
+            .filter(|h| {
+                let Some(g) = snap.group(&h.app).filter(|g| g.mb >= 1024) else {
+                    return false;
+                };
+                let names: Vec<&str> = g
+                    .pids
+                    .iter()
+                    .filter_map(|&p| snap.proc(p))
+                    .flat_map(|p| [p.name.as_str(), p.args.as_str()])
+                    .collect();
+                habits::allowed(h, cfg, &names)
+            })
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let window = cfg.idle_minutes as i64 * 60;
+        snap.attach_history(&history::load(now - window - 120), window);
+        let Some(h) = due
+            .into_iter()
+            .filter(|h| {
+                let i = snap.idle_group(&h.app, cfg.idle_minutes);
+                i.known && i.idle
+            })
+            .max_by_key(|h| snap.group(&h.app).map(|g| g.mb))
+        else {
+            return;
+        };
+        let Some(g) = snap.group(&h.app) else { return };
+        // Name the finding that frees it, when a rule has one.
+        let fs = rules::suggest(snap, cfg);
+        let how = fs
+            .iter()
+            .filter(|f| f.actionable())
+            .find(|f| f.pids.iter().any(|p| g.pids.contains(p)))
+            .map(|f| format!("Run: ramster free {}", f.id))
+            .unwrap_or_else(|| "Quit it if you're done for now.".into());
+        notify(
+            &format!("{} is usually idle by now", h.app),
+            &format!(
+                "It's idle again and holds {} (on your days it's idle {}). {how}",
+                fmt_mb(g.mb),
+                h.when()
+            ),
+        );
+        logf(&format!("habit hint: {} ({})", h.app, h.when()));
+        self.told.insert(h.app.clone(), today);
+        *last_notify = now;
+    }
 }
 
 // ---- notifications ------------------------------------------------------------
@@ -543,5 +700,99 @@ mod tests {
         assert!(systemd_unit("/x/100%/ramster", "/l").contains("ExecStart=\"/x/100%%/ramster\""));
         assert!(systemd_unit("/home/me/$tools/ramster", "/l")
             .contains("ExecStart=\"/home/me/$$tools/ramster\" daemon"));
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+    use crate::probe::Mem;
+
+    fn proc(pid: i32, ppid: i32, name: &str, path: &str, args: &str) -> Proc {
+        Proc {
+            pid,
+            ppid,
+            uid: uid(),
+            name: name.into(),
+            path: path.into(),
+            args: args.into(),
+            start: 1,
+            footprint: 600 << 20,
+            readable: true,
+            resp_pid: pid,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn samples_say_what_each_group_is() {
+        let procs = vec![
+            proc(
+                10,
+                1,
+                "Slack",
+                "/Applications/Slack.app/Contents/MacOS/Slack",
+                "",
+            ),
+            proc(
+                11,
+                1,
+                "Finder",
+                "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+                "",
+            ),
+            proc(
+                12,
+                1,
+                "Mail",
+                "/System/Applications/Mail.app/Contents/MacOS/Mail",
+                "",
+            ),
+            proc(
+                13,
+                1,
+                "Google Chrome",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "",
+            ),
+            proc(
+                14,
+                1,
+                "java",
+                "/usr/bin/java",
+                "java org.gradle.launcher.daemon.bootstrap.GradleDaemon 9.1",
+            ),
+            proc(15, 1, "claude", "/opt/claude/claude", "claude"),
+            proc(
+                16,
+                1,
+                "postgres",
+                "/opt/homebrew/bin/postgres",
+                "postgres -D /db",
+            ),
+            // An app with a helper from /usr/bin is still an app.
+            proc(
+                17,
+                1,
+                "studio",
+                "/Applications/Android Studio.app/Contents/MacOS/studio",
+                "",
+            ),
+            Proc {
+                resp_pid: 17,
+                ..proc(18, 17, "fsnotifier", "/usr/bin/fsnotifier", "")
+            },
+        ];
+        let s = Snapshot::build(procs, Default::default(), Mem::default());
+        let smp = to_sample(&s);
+        let kind = |n: &str| smp.g.iter().find(|g| g.n == n).map(|g| g.q);
+        assert_eq!(kind("Slack"), Some(KIND_APP));
+        assert_eq!(kind("Mail"), Some(KIND_APP));
+        assert_eq!(kind("Finder"), Some(0));
+        assert_eq!(kind("Google Chrome"), Some(0));
+        assert_eq!(kind("Gradle daemons"), Some(KIND_DEV));
+        assert_eq!(kind("AI agents"), Some(0));
+        assert_eq!(kind("postgres"), Some(0));
+        assert_eq!(kind("Android Studio"), Some(KIND_APP));
     }
 }

@@ -1,9 +1,11 @@
 //! Turns raw processes into app groups, findings and reports.
 
 pub mod act;
+pub mod agents;
 pub mod custom;
 pub mod devtools;
 pub mod facts;
+pub mod habits;
 pub mod report;
 pub mod rules;
 
@@ -375,6 +377,27 @@ pub const DEV_SERVERS: &[&str] = &[
     "Storybook",
     "Metro bundler",
 ];
+
+/// Developer tools ramster has a rule to stop: the buckets `dev_kind` makes,
+/// plus Docker (an app, freed by its own rule).
+pub fn is_dev_group(name: &str) -> bool {
+    const GROUPS: &[&str] = &[
+        "Gradle daemons",
+        "Kotlin daemon",
+        "Maven daemon",
+        "Android emulator",
+        "iOS Simulator",
+        "nx daemon",
+        "turbo daemon",
+        OLLAMA,
+        LM_STUDIO,
+        LLM_SERVER,
+        JEST,
+        VITEST,
+        "Docker",
+    ];
+    GROUPS.contains(&name) || DEV_SERVERS.contains(&name)
+}
 
 /// Developer tools that deserve their own bucket.
 pub fn dev_kind(p: &Proc) -> Option<&'static str> {

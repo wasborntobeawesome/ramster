@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Mem, Proc};
+use super::{is_shell, Mem, Proc};
 
 /// The fields of /proc/<pid>/stat that ramster uses.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -291,6 +291,8 @@ pub fn display_name(id: &str) -> String {
         ("com.visualstudio.code", "Visual Studio Code"),
         ("cursor", "Cursor"),
         ("windsurf", "Windsurf"),
+        ("codium", "VSCodium"),
+        ("com.vscodium.codium", "VSCodium"),
         ("slack", "Slack"),
         ("com.slack.Slack", "Slack"),
         ("discord", "Discord"),
@@ -344,16 +346,6 @@ pub fn placement(cgroup: &str) -> Placement {
         unit: unit.map(String::from),
         app: unit.and_then(app_of_unit),
     }
-}
-
-const SHELLS: &[&str] = &[
-    "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh", "elvish",
-    "pwsh",
-];
-
-fn is_shell(p: &Proc) -> bool {
-    let exe = p.path.rsplit('/').next().unwrap_or("");
-    SHELLS.contains(&p.name.as_str()) || SHELLS.contains(&exe)
 }
 
 /// Set `Proc::app` for the processes that are really part of a desktop app.
