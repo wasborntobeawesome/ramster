@@ -62,7 +62,7 @@ proc-janitor's grace period (we require 2 min of age).
   VS Code-style extension hosts, Jest/Vitest, Next/Vite/webpack/Astro/Nuxt/Storybook/Metro dev servers, Electron apps
 - Rules as data: `~/.ramster/rules.d/*.json` (match by name/args/path/app, tier, when, action), `ramster rules`
 - History files older than a day are gzipped (~14× smaller)
-- Still open: publish (tap repo, crates.io, first tagged release); LICENSE file. Later: Apple Developer ID so
+- Still open: publish (tap repo, crates.io, first tagged release, planned as 0.4.0). Later: Apple Developer ID so
   the downloaded app zip and a cask open without a Gatekeeper warning
 
 ### v0.3: other platforms

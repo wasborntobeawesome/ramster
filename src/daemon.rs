@@ -119,13 +119,15 @@ fn kind_of(s: &Snapshot, g: &AppGroup) -> u8 {
     if is_dev_group(&g.name) {
         return KIND_DEV;
     }
-    // Finder, the Dock and other OS parts live under /System/Library; Apple's
-    // own apps (Mail, Notes) under /System/Applications are fine.
+    // Finder, the Dock and other OS parts are bundles under /System/Library;
+    // Apple's own apps (Mail, Notes) under /System/Applications are fine. Only
+    // the bundle counts: apps run helpers from /usr/bin too.
     let os_part = g
         .pids
         .iter()
         .filter_map(|&p| s.proc(p))
-        .any(|p| p.path.starts_with("/System/Library/") || p.path.starts_with("/usr/"));
+        .find(|p| p.path.contains(".app/Contents/"))
+        .is_some_and(|p| p.path.starts_with("/System/Library/"));
     if g.is_app && !os_part && rules::may_suggest_quitting(&g.name) {
         KIND_APP
     } else {
@@ -768,6 +770,18 @@ mod kind_tests {
                 "/opt/homebrew/bin/postgres",
                 "postgres -D /db",
             ),
+            // An app with a helper from /usr/bin is still an app.
+            proc(
+                17,
+                1,
+                "studio",
+                "/Applications/Android Studio.app/Contents/MacOS/studio",
+                "",
+            ),
+            Proc {
+                resp_pid: 17,
+                ..proc(18, 17, "fsnotifier", "/usr/bin/fsnotifier", "")
+            },
         ];
         let s = Snapshot::build(procs, Default::default(), Mem::default());
         let smp = to_sample(&s);
@@ -779,5 +793,6 @@ mod kind_tests {
         assert_eq!(kind("Gradle daemons"), Some(KIND_DEV));
         assert_eq!(kind("AI agents"), Some(0));
         assert_eq!(kind("postgres"), Some(0));
+        assert_eq!(kind("Android Studio"), Some(KIND_APP));
     }
 }

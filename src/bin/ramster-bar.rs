@@ -44,9 +44,9 @@ mod bar {
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
     use ramster::analyze::rules::{Finding, CONFIRM, INFO, SAFE};
-    use ramster::analyze::{act, habits, report};
+    use ramster::analyze::{act, agents, habits, report};
     use ramster::config::Config;
-    use ramster::util::{fmt_gb, fmt_mb, now_unix, run as run_cmd};
+    use ramster::util::{fmt_gb, fmt_mb, fmt_minutes, now_unix, run as run_cmd};
     use ramster::{daemon, history, mcp, probe};
 
     const TAB_STOP: f64 = 300.0;
@@ -438,6 +438,7 @@ mod bar {
             for g in snap.groups.iter().take(TOP_APPS) {
                 menu.addItem(&row(mtm, &g.name, &fmt_mb(g.mb), None));
             }
+            self.add_agents(menu, &snap);
 
             // Actions
             let safe: Vec<(usize, &Finding)> = fs
@@ -580,6 +581,94 @@ mod bar {
             self.refresh_title();
         }
 
+        /// "AI agent sessions (n) · size" with a submenu: each session with what
+        /// it started. A few syscalls per session (its working directory).
+        fn add_agents(&self, menu: &NSMenu, snap: &ramster::analyze::Snapshot) {
+            const SHOWN: usize = 15;
+            let mtm = self.mtm();
+            let a = agents::account(snap, None);
+            if a.sessions.is_empty() {
+                return;
+            }
+            let sub = NSColor::secondaryLabelColor();
+            let head = row(
+                mtm,
+                &format!("AI agent sessions ({})", a.sessions.len()),
+                &fmt_mb(a.total_mb),
+                None,
+            );
+            let submenu = NSMenu::new(mtm);
+            submenu.setAutoenablesItems(false);
+            for x in a.sessions.iter().take(SHOWN) {
+                let r = row(
+                    mtm,
+                    &format!("{} · {}", x.workspace, x.agent),
+                    &fmt_mb(x.mb),
+                    None,
+                );
+                r.setEnabled(true);
+                let mut tip = format!(
+                    "{} · up {} · {} processes · pid {}",
+                    x.cwd,
+                    fmt_minutes(x.age_minutes as f64),
+                    x.procs,
+                    x.pid
+                );
+                for p in &x.parts {
+                    tip += &format!("\n{}  {}", p.name, fmt_mb(p.mb));
+                }
+                r.setToolTip(Some(&ns(&tip)));
+                submenu.addItem(&r);
+                let parts: Vec<String> = x
+                    .parts
+                    .iter()
+                    .take(2)
+                    .map(|p| format!("{} {}", p.name, fmt_mb(p.mb)))
+                    .collect();
+                if !parts.is_empty() {
+                    let d = row(mtm, &parts.join(", "), "", Some(&sub));
+                    d.setIndentationLevel(1);
+                    d.setEnabled(false);
+                    submenu.addItem(&d);
+                }
+            }
+            if a.sessions.len() > SHOWN {
+                let more = row(
+                    mtm,
+                    &format!("{} more: ramster agents", a.sessions.len() - SHOWN),
+                    "",
+                    Some(&sub),
+                );
+                more.setEnabled(false);
+                submenu.addItem(&more);
+            }
+            // Conductor names workspaces "<repo>/<name>": a per-repository total
+            // once a repository has several sessions.
+            let mut repos: Vec<(&str, usize, u64)> = Vec::new();
+            for w in &a.workspaces {
+                let repo = w.name.split('/').next().unwrap_or(&w.name);
+                match repos.iter_mut().find(|r| r.0 == repo) {
+                    Some(r) => (r.1, r.2) = (r.1 + w.sessions, r.2 + w.mb),
+                    None => repos.push((repo, w.sessions, w.mb)),
+                }
+            }
+            if repos.iter().any(|r| r.1 > 1) {
+                repos.sort_by(|x, y| y.2.cmp(&x.2).then(x.0.cmp(y.0)));
+                submenu.addItem(&NSMenuItem::separatorItem(mtm));
+                submenu.addItem(&NSMenuItem::sectionHeaderWithTitle(
+                    &ns("By repository"),
+                    mtm,
+                ));
+                for (name, n, mb) in repos {
+                    let r = row(mtm, &format!("{name} ({n})"), &fmt_mb(mb), None);
+                    r.setEnabled(false);
+                    submenu.addItem(&r);
+                }
+            }
+            head.setSubmenu(Some(&submenu));
+            menu.addItem(&head);
+        }
+
         fn alert(&self, title: &str, text: &str, buttons: &[&str], critical: bool) -> bool {
             let mtm = self.mtm();
             let app = NSApplication::sharedApplication(mtm);
@@ -694,7 +783,23 @@ mod bar {
                     );
                 }
             }
-            let learned = habits::load_cached();
+            if r.peak_agent_sessions > 0 {
+                t += &format!(
+                    "\nAI agent sessions: up to {} at once using {:.1} GB",
+                    r.peak_agent_sessions, r.peak_agents_gb
+                );
+                if let Some(a) = r.agents.first() {
+                    t += &format!(
+                        " · heaviest workspace {} ({} avg)",
+                        a.workspace,
+                        fmt_mb(a.avg_mb)
+                    );
+                }
+                t += "\n";
+            }
+            let cfg = Config::load();
+            let mut learned = habits::load_cached();
+            learned.retain(|h| habits::allowed(h, &cfg, &[]));
             if !learned.is_empty() {
                 t += "\nHabits:\n";
                 for h in learned.iter().take(4) {

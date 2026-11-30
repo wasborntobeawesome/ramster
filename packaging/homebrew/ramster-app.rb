@@ -10,7 +10,7 @@
 # On each release update version and sha256 (the ramster-<version>.app.zip line
 # of the release's SHA256SUMS).
 cask "ramster-app" do
-  version "0.1.0"
+  version "0.4.0"
   sha256 "REPLACE_WITH_SHA256_OF_ramster-#{version}.app.zip"
 
   url "https://github.com/wasborntobeawesome/ramster/releases/download/v#{version}/ramster-#{version}.app.zip"

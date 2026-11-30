@@ -318,7 +318,7 @@ make lint    # rustfmt + clippy -D warnings
 ### Release
 
 1. Bump `version` in `Cargo.toml` (the app's Info.plist version is filled in from it) and commit.
-2. `git tag v0.2.0 && git push --tags`. The `release` workflow builds universal binaries, runs `make dist` and
+2. `git tag v0.4.0 && git push --tags`. The `release` workflow builds universal binaries, runs `make dist` and
    attaches `ramster-<v>-macos-universal.tar.gz`, `ramster-<v>.app.zip` and `SHA256SUMS` to the GitHub release.
    No Apple account is needed: without signing secrets the build is ad-hoc signed, which is all the Homebrew
    formula and `cargo install` need. Later, with a Developer ID, set the `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`,
