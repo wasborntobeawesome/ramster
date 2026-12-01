@@ -154,7 +154,7 @@ pub fn parse_lsof_pids(out: &str) -> HashSet<i32> {
         .collect()
 }
 
-fn docker_bin() -> Option<String> {
+pub(crate) fn docker_bin() -> Option<String> {
     which(
         "docker",
         &[

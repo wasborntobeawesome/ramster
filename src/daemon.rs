@@ -29,6 +29,8 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
     let interval = Duration::from_secs(cfg.interval_sec);
     let mut prev: Option<(Vec<Proc>, Instant)> = None;
     let (mut last_notify, mut last_auto, mut last_prune) = (0i64, 0i64, 0i64);
+    // Survives restarts, so a login doesn't repeat the warning.
+    let mut last_disk = read_stamp(&disk_stamp_path());
     let mut warn_streak = 0;
     // What was learned last time, until the first relearn finishes.
     let mut learned: Vec<habits::Habit> = habits::load_cached();
@@ -60,6 +62,9 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
             } else if cfg.notify && cfg.habit_hints {
                 hints.check(&cfg, &mut snap, &learned, &mut last_notify);
             }
+        }
+        if cfg.notify {
+            disk_check(&cfg, &mut last_disk, last_notify);
         }
         if let Some(rx) = &relearn {
             match rx.try_recv() {
@@ -260,6 +265,47 @@ fn react(cfg: &Config, snap: &mut Snapshot, last_notify: &mut i64, last_auto: &m
         ),
         &format!("{}. Run: ramster free", top.join(", ")),
     );
+}
+
+/// Nearly full disk: macOS swaps to disk, so say so (at most every 12 hours,
+/// across daemon restarts). One statfs call; the cleanup scan itself only runs
+/// when the user asks. Has its own timer: memory-pressure warnings must not be
+/// held back by it.
+fn disk_check(cfg: &Config, last_disk: &mut i64, last_notify: i64) {
+    let now = now_unix();
+    if !disk_due(now, *last_disk, last_notify) {
+        return;
+    }
+    let Some(d) = crate::clean::disk(cfg).filter(|d| d.low) else {
+        return;
+    };
+    *last_disk = now;
+    let path = disk_stamp_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, now.to_string());
+    logf(&format!("low disk: {} free", fmt_mb(d.free_mb)));
+    notify(
+        &format!("Disk almost full: {} free", fmt_mb(d.free_mb)),
+        "macOS swaps to disk; without room, memory pressure turns into hangs. Run: ramster clean",
+    );
+}
+
+/// 12 h since the last disk warning, and not right on top of another notification.
+fn disk_due(now: i64, last_disk: i64, last_notify: i64) -> bool {
+    now - last_disk >= 12 * 3600 && now - last_notify >= 600
+}
+
+fn disk_stamp_path() -> std::path::PathBuf {
+    config::home().join("disk-notified")
+}
+
+fn read_stamp(p: &std::path::Path) -> i64 {
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 // ---- habit hints -------------------------------------------------------------
@@ -687,6 +733,22 @@ mod service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_warning_has_its_own_timer() {
+        let now = 1_800_000_000;
+        assert!(disk_due(now, 0, 0));
+        assert!(!disk_due(now, now - 3600, 0)); // warned an hour ago
+        assert!(disk_due(now, now - 13 * 3600, 0));
+        assert!(!disk_due(now, 0, now - 60)); // another notification just went out
+        let dir = std::env::temp_dir().join(format!("ramster-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("disk-notified");
+        assert_eq!(read_stamp(&f), 0);
+        std::fs::write(&f, "1234\n").unwrap();
+        assert_eq!(read_stamp(&f), 1234);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn systemd_unit_quotes_paths() {

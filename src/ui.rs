@@ -7,6 +7,7 @@ use crate::analyze::agents::Accounting;
 use crate::analyze::report::Report;
 use crate::analyze::rules::{Finding, CONFIRM, SAFE};
 use crate::analyze::Snapshot;
+use crate::clean::{Disk, Item as CleanItem};
 use crate::probe::pressure_name;
 use crate::util::{fmt_gb, fmt_mb, fmt_minutes, fmt_stamp};
 
@@ -123,27 +124,136 @@ pub fn groups(s: &Snapshot, n: usize) {
     println!();
 }
 
+/// One line of a tiered list: a memory finding or a disk cleanup item.
+pub struct Row<'a> {
+    pub safety: &'a str,
+    pub actionable: bool,
+    pub mb: u64,
+    pub title: &'a str,
+    pub id: &'a str,
+    pub detail: &'a str,
+    pub tip: &'a str,
+}
+
+struct Labels<'a> {
+    nothing: &'a str,
+    safe: &'a str,
+    safe_hint: &'a str,
+    confirm: &'a str,
+    confirm_hint: &'a str,
+    footer: &'a str,
+    /// Show sizes on advice lines (disk items have one; memory advice doesn't).
+    info_size: bool,
+}
+
 pub fn findings(fs: &[Finding], compact: bool) {
-    if fs.is_empty() {
+    let rows: Vec<Row> = fs
+        .iter()
+        .map(|f| Row {
+            safety: f.safety,
+            actionable: f.actionable(),
+            mb: f.frees_mb,
+            title: &f.title,
+            id: &f.id,
+            detail: &f.detail,
+            tip: &f.tip,
+        })
+        .collect();
+    tiered(
+        &rows,
+        compact,
+        &Labels {
+            nothing: "Nothing obvious to free. Memory use looks intentional.",
+            safe: "SAFE TO FREE",
+            safe_hint: "restarts on demand, nothing lost · ramster free --safe",
+            confirm: "NEEDS YOUR OK",
+            confirm_hint: "stops something you may be using · ramster free <id>",
+            footer: "Run `ramster suggest` for details and tips, `ramster free --safe` to reclaim the safe items.",
+            info_size: false,
+        },
+    );
+}
+
+/// `ramster clean`: disk line, then what can be cleaned by tier.
+pub fn clean(disk: Option<&Disk>, items: &[CleanItem]) {
+    if let Some(d) = disk {
+        disk_line(d);
+    }
+    let rows: Vec<Row> = items
+        .iter()
+        .map(|i| Row {
+            safety: i.safety,
+            actionable: i.actionable(),
+            mb: i.frees_mb,
+            title: &i.title,
+            id: &i.id,
+            detail: &i.detail,
+            tip: &i.tip,
+        })
+        .collect();
+    tiered(
+        &rows,
+        false,
+        &Labels {
+            nothing:
+                "Nothing worth cleaning: no big caches, old build data or unused simulators found.",
+            safe: "SAFE TO CLEAN",
+            safe_hint: "rebuilt or downloaded again on demand · ramster clean --safe",
+            confirm: "NEEDS YOUR OK",
+            confirm_hint: "deletes something you may still want · ramster clean <id>",
+            footer: "",
+            info_size: true,
+        },
+    );
+}
+
+pub fn disk_line(d: &Disk) {
+    let free = fmt_mb(d.free_mb);
+    let line = format!(
+        "{} {} free of {} ({:.0}% used)",
+        c(BOLD, "Disk"),
+        if d.low {
+            c(&format!("{RED};{BOLD}"), &free)
+        } else {
+            free
+        },
+        fmt_mb(d.total_mb),
+        d.used_percent()
+    );
+    if d.low {
         println!(
-            "{}",
-            c(
-                GREEN,
-                "Nothing obvious to free. Memory use looks intentional."
-            )
+            "{line} · {}\n",
+            c(YELLOW, "low: macOS needs free disk for swap")
         );
+    } else {
+        println!("{line}\n");
+    }
+}
+
+/// One line under the memory overview when the disk is nearly full.
+pub fn disk_warning(d: &Disk) {
+    println!(
+        "  {} Only {} of disk left. macOS swaps to disk; when it runs out, memory pressure turns into hangs. Run `ramster clean`.\n",
+        c(YELLOW, "!"),
+        fmt_mb(d.free_mb)
+    );
+}
+
+fn tiered(rows: &[Row], compact: bool, l: &Labels) {
+    if rows.is_empty() {
+        println!("{}", c(GREEN, l.nothing));
         return;
     }
-    let safe: Vec<&Finding> = fs
+    let safe: Vec<&Row> = rows
         .iter()
-        .filter(|f| f.safety == SAFE && f.actionable())
+        .filter(|f| f.safety == SAFE && f.actionable)
         .collect();
-    let confirm: Vec<&Finding> = fs
+    let confirm: Vec<&Row> = rows
         .iter()
-        .filter(|f| f.safety == CONFIRM && f.actionable())
+        .filter(|f| f.safety == CONFIRM && f.actionable)
         .collect();
-    let info: Vec<&Finding> = fs.iter().filter(|f| !f.actionable()).collect();
-    let section = |title: String, hint: &str, list: &[&Finding]| {
+    let info: Vec<&Row> = rows.iter().filter(|f| !f.actionable).collect();
+    let section = |title: String, hint: &str, list: &[&Row]| {
         if list.is_empty() {
             return;
         }
@@ -151,12 +261,12 @@ pub fn findings(fs: &[Finding], compact: bool) {
         for f in list {
             println!(
                 "  {:<9} {}  {}",
-                fmt_mb(f.frees_mb),
+                fmt_mb(f.mb),
                 f.title,
                 c(DIM, &format!("[{}]", f.id))
             );
             if !f.detail.is_empty() {
-                println!("            {}", c(DIM, &f.detail));
+                println!("            {}", c(DIM, f.detail));
             }
             if !f.tip.is_empty() && !compact {
                 println!("            {} {}", c(CYAN, "tip:"), f.tip);
@@ -164,39 +274,42 @@ pub fn findings(fs: &[Finding], compact: bool) {
         }
         println!();
     };
-    let sum = |l: &[&Finding]| l.iter().map(|f| f.frees_mb).sum::<u64>();
+    let sum = |l: &[&Row]| l.iter().map(|f| f.mb).sum::<u64>();
     section(
         c(
             &format!("{GREEN};{BOLD}"),
-            &format!("SAFE TO FREE · {}", fmt_mb(sum(&safe))),
+            &format!("{} · {}", l.safe, fmt_mb(sum(&safe))),
         ),
-        "restarts on demand, nothing lost · ramster free --safe",
+        l.safe_hint,
         &safe,
     );
     section(
         c(
             &format!("{YELLOW};{BOLD}"),
-            &format!("NEEDS YOUR OK · {}", fmt_mb(sum(&confirm))),
+            &format!("{} · {}", l.confirm, fmt_mb(sum(&confirm))),
         ),
-        "stops something you may be using · ramster free <id>",
+        l.confirm_hint,
         &confirm,
     );
     if !info.is_empty() {
         println!("{}", c(BOLD, "ADVICE"));
         for f in info {
-            let mut line = f.title.clone();
+            let mut line = f.title.to_string();
+            if l.info_size && f.mb > 0 {
+                line += &format!(" · {}", fmt_mb(f.mb));
+            }
             if !f.detail.is_empty() {
                 line += &c(DIM, &format!(" ({})", f.detail));
             }
             println!("  • {line}");
             if !f.tip.is_empty() && !compact {
-                println!("    {}", c(DIM, &f.tip));
+                println!("    {}", c(DIM, f.tip));
             }
         }
         println!();
     }
-    if compact {
-        println!("{}", c(DIM, "Run `ramster suggest` for details and tips, `ramster free --safe` to reclaim the safe items."));
+    if compact && !l.footer.is_empty() {
+        println!("{}", c(DIM, l.footer));
     }
 }
 

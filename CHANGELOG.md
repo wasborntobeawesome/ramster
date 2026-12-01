@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+**Disk cleanup**
+- `ramster clean` (and MCP `disk_scan` / `disk_clean`): caches and build data that tools rebuild on demand,
+  in the same safe / confirm / info tiers as memory. Xcode DerivedData of deleted or old projects (archived
+  Conductor workspaces included), old DeviceSupport versions, unused and unavailable simulators, old
+  simulator runtimes, Android emulator snapshots, unused emulators and system images, old Gradle versions,
+  caches of old IDE versions, package-manager caches, Docker build cache and unused images, old logs, the
+  Trash, and build outputs (`node_modules`, `target`, `build`, `.venv`, `Pods`, …) of projects untouched for
+  `stale_days`.
+- Guarded deletion: only your own files at least two folders below home, no symlinks, and every folder is
+  checked again (still unused, project still gone) right before it is deleted. Caches whose tool is running
+  need your OK.
+- Free disk in `ramster`, `status`, the menu bar (with a Clean disk submenu), `memory_status` and
+  `memory_check`; the sampler notifies when it drops below `min_free_disk_gb` (default 20), since macOS
+  swaps to disk.
+
 ## 0.4.0 (first release)
 
 Everything built so far, released together.

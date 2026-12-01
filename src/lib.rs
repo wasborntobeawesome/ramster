@@ -1,7 +1,8 @@
-//! ramster core: probing, analysis, rules, actions, history, MCP and the daemon.
+//! ramster core: probing, analysis, rules, actions, disk cleanup, history, MCP and the daemon.
 //! Used by the `ramster` CLI and the `ramster-bar` menu bar app.
 
 pub mod analyze;
+pub mod clean;
 pub mod config;
 pub mod daemon;
 pub mod history;

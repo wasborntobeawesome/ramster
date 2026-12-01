@@ -6,6 +6,9 @@
 //! - Menu open: one process scan (~20 ms). CPU is measured against the previous scan,
 //!   so there is no sleep and no lag.
 //! - Freeing runs on a background thread; the UI never blocks on it.
+//! - Disk: one statfs per menu open. The cleanup scan (a few seconds of disk
+//!   reads) runs only when asked, on a background thread; its result is kept
+//!   for the next menu open.
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -47,10 +50,16 @@ mod bar {
     use ramster::analyze::{act, agents, habits, report};
     use ramster::config::Config;
     use ramster::util::{fmt_gb, fmt_mb, fmt_minutes, now_unix, run as run_cmd};
-    use ramster::{daemon, history, mcp, probe};
+    use ramster::{clean, daemon, history, mcp, probe};
 
     const TAB_STOP: f64 = 300.0;
     const TOP_APPS: usize = 8;
+
+    /// Last disk cleanup scan, shown in the "Clean disk" submenu.
+    struct DiskScan {
+        at: Instant,
+        items: Vec<clean::Item>,
+    }
 
     #[derive(Default)]
     struct State {
@@ -63,6 +72,8 @@ mod bar {
         state: RefCell<State>,
         busy: Arc<AtomicBool>,
         last_msg: Arc<Mutex<Option<String>>>,
+        scanning: Arc<AtomicBool>,
+        disk_scan: Arc<Mutex<Option<DiskScan>>>,
     }
 
     define_class!(
@@ -96,6 +107,32 @@ mod bar {
                     return;
                 }
                 self.spawn_free(vec![f.id.clone()], f.title.clone());
+            }
+
+            #[unsafe(method(scanDisk:))]
+            fn scan_disk(&self, _sender: &NSMenuItem) {
+                self.spawn_scan();
+            }
+
+            #[unsafe(method(cleanSafe:))]
+            fn clean_safe(&self, _sender: &NSMenuItem) {
+                self.spawn_clean(vec!["safe".into()], "safe items".into(), false);
+            }
+
+            #[unsafe(method(cleanOne:))]
+            fn clean_one(&self, sender: &NSMenuItem) {
+                let it = {
+                    let g = self.ivars().disk_scan.lock();
+                    match g.ok().and_then(|g| g.as_ref().and_then(|d| d.items.get(sender.tag() as usize).cloned())) {
+                        Some(it) => it,
+                        None => return,
+                    }
+                };
+                let confirmed = it.safety == CONFIRM;
+                if confirmed && !self.confirm_clean(&it) {
+                    return;
+                }
+                self.spawn_clean(vec![it.id.clone()], it.title.clone(), confirmed);
             }
 
             #[unsafe(method(showReport:))]
@@ -257,6 +294,17 @@ mod bar {
         }
     }
 
+    fn clean_tip(c: &clean::Item) -> String {
+        let mut t = c.detail.clone();
+        if !c.action.is_empty() {
+            t += &format!("\nAction: {}", c.action);
+        }
+        if !c.tip.is_empty() {
+            t += &format!("\n\n{}", c.tip);
+        }
+        t.trim().to_string()
+    }
+
     fn pressure_color(level: i32) -> Option<Retained<NSColor>> {
         match level {
             l if l >= 4 => Some(NSColor::systemRedColor()),
@@ -315,6 +363,8 @@ mod bar {
                 state: RefCell::new(State::default()),
                 busy: Arc::new(AtomicBool::new(false)),
                 last_msg: Arc::new(Mutex::new(None)),
+                scanning: Arc::new(AtomicBool::new(false)),
+                disk_scan: Arc::new(Mutex::new(None)),
             });
             unsafe { msg_send![super(this), init] }
         }
@@ -418,8 +468,28 @@ mod bar {
                 12.0,
             )));
             menu.addItem(&detail);
+            let disk = clean::disk(&cfg);
+            if let Some(d) = &disk {
+                let line = item(mtm, "", None, "");
+                let orange = NSColor::systemOrangeColor();
+                line.setAttributedTitle(Some(&styled(
+                    &format!(
+                        "Disk {} free{}",
+                        fmt_mb(d.free_mb),
+                        if d.low {
+                            " · low, swap needs room"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Some(if d.low { &orange } else { &sub }),
+                    false,
+                    12.0,
+                )));
+                menu.addItem(&line);
+            }
             if self.ivars().busy.load(Ordering::Relaxed) {
-                menu.addItem(&row(mtm, "Freeing memory…", "", Some(&sub)));
+                menu.addItem(&row(mtm, "Working…", "", Some(&sub)));
             } else if let Some(msg) = self.ivars().last_msg.lock().ok().and_then(|g| g.clone()) {
                 menu.addItem(&row(
                     mtm,
@@ -535,6 +605,8 @@ mod bar {
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
                 menu.addItem(&row(mtm, "Nothing obvious to free", "", Some(&sub)));
             }
+
+            self.add_disk(menu, disk.is_some_and(|d| d.low));
 
             // Footer
             menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -667,6 +739,234 @@ mod bar {
             }
             head.setSubmenu(Some(&submenu));
             menu.addItem(&head);
+        }
+
+        /// "Clean disk" submenu: what the last scan found, or a scan button.
+        fn add_disk(&self, menu: &NSMenu, low: bool) {
+            const FRESH: Duration = Duration::from_secs(30 * 60);
+            let mtm = self.mtm();
+            let sub = NSColor::secondaryLabelColor();
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            if self.ivars().scanning.load(Ordering::Relaxed) {
+                menu.addItem(&row(mtm, "Scanning disk…", "", Some(&sub)));
+                return;
+            }
+            let guard = self.ivars().disk_scan.lock();
+            let scan = guard
+                .as_ref()
+                .ok()
+                .and_then(|g| g.as_ref())
+                .filter(|d| d.at.elapsed() < FRESH);
+            let Some(scan) = scan else {
+                let it = self.action_item("Find disk space to clean…", sel!(scanDisk:), "");
+                if low {
+                    it.setAttributedTitle(Some(&styled(
+                        "Find disk space to clean…",
+                        Some(&NSColor::systemOrangeColor()),
+                        false,
+                        0.0,
+                    )));
+                }
+                it.setToolTip(Some(&ns("Looks for caches, old Xcode/Android/Gradle data, unused simulators and old build outputs (takes a few seconds).")));
+                menu.addItem(&it);
+                return;
+            };
+            let busy = self.ivars().busy.load(Ordering::Relaxed);
+            let items = &scan.items;
+            let safe: Vec<(usize, &clean::Item)> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.safety == SAFE && i.actionable())
+                .collect();
+            let confirm: Vec<(usize, &clean::Item)> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.safety == CONFIRM && i.actionable())
+                .collect();
+            let total: u64 = safe.iter().chain(&confirm).map(|(_, i)| i.frees_mb).sum();
+            let head = row(mtm, "Clean disk", &fmt_mb(total), None);
+            let submenu = NSMenu::new(mtm);
+            submenu.setAutoenablesItems(false);
+            if !safe.is_empty() {
+                let safe_mb: u64 = safe.iter().map(|(_, i)| i.frees_mb).sum();
+                let it = self.action_item("", sel!(cleanSafe:), "");
+                it.setAttributedTitle(Some(&styled(
+                    &format!("Clean {} safely\t{} items", fmt_mb(safe_mb), safe.len()),
+                    Some(&NSColor::systemGreenColor()),
+                    true,
+                    0.0,
+                )));
+                it.setEnabled(!busy);
+                it.setToolTip(Some(&ns(
+                    "Caches and old build data that tools rebuild or download again on demand.",
+                )));
+                submenu.addItem(&it);
+                for (i, c) in &safe {
+                    let r = self.action_item("", sel!(cleanOne:), "");
+                    r.setAttributedTitle(Some(&styled(
+                        &format!("{}\t{}", c.title, fmt_mb(c.frees_mb)),
+                        Some(&sub),
+                        false,
+                        0.0,
+                    )));
+                    r.setIndentationLevel(1);
+                    r.setTag(*i as isize);
+                    r.setEnabled(!busy);
+                    r.setToolTip(Some(&ns(&clean_tip(c))));
+                    submenu.addItem(&r);
+                }
+            }
+            if !confirm.is_empty() {
+                submenu.addItem(&NSMenuItem::separatorItem(mtm));
+                submenu.addItem(&NSMenuItem::sectionHeaderWithTitle(
+                    &ns("Needs your OK"),
+                    mtm,
+                ));
+                for (i, c) in &confirm {
+                    let r = self.action_item("", sel!(cleanOne:), "");
+                    r.setAttributedTitle(Some(&styled(
+                        &format!("{}…\t{}", c.title, fmt_mb(c.frees_mb)),
+                        None,
+                        false,
+                        0.0,
+                    )));
+                    r.setTag(*i as isize);
+                    r.setEnabled(!busy);
+                    r.setToolTip(Some(&ns(&clean_tip(c))));
+                    submenu.addItem(&r);
+                }
+            }
+            if safe.is_empty() && confirm.is_empty() {
+                submenu.addItem(&row(mtm, "Nothing worth cleaning", "", Some(&sub)));
+            }
+            submenu.addItem(&NSMenuItem::separatorItem(mtm));
+            let again = self.action_item("Scan again", sel!(scanDisk:), "");
+            again.setEnabled(!busy);
+            submenu.addItem(&again);
+            submenu.addItem(&row(
+                mtm,
+                &format!(
+                    "Scanned {} ago",
+                    fmt_minutes(scan.at.elapsed().as_secs_f64() / 60.0)
+                ),
+                "",
+                Some(&sub),
+            ));
+            head.setSubmenu(Some(&submenu));
+            menu.addItem(&head);
+        }
+
+        fn confirm_clean(&self, it: &clean::Item) -> bool {
+            let mut text = String::new();
+            if !it.detail.is_empty() {
+                text += &format!("{}\n\n", it.detail);
+            }
+            text += &format!(
+                "This will {}.\nFrees about {}.",
+                it.action,
+                fmt_mb(it.frees_mb)
+            );
+            if !it.tip.is_empty() {
+                text += &format!("\n\n{}", it.tip);
+            }
+            self.alert(
+                &format!("{}?", it.title),
+                &text,
+                &["Delete", "Cancel"],
+                true,
+            )
+        }
+
+        /// Scan the disk off the main thread; the next menu open shows the result.
+        fn spawn_scan(&self) {
+            if self.ivars().scanning.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let scanning = self.ivars().scanning.clone();
+            let store = self.ivars().disk_scan.clone();
+            std::thread::spawn(move || {
+                let sc = clean::scan(&Config::load(), &[]);
+                let safe = clean::sum_mb(&sc.items, SAFE);
+                let all = safe + clean::sum_mb(&sc.items, CONFIRM);
+                if let Ok(mut g) = store.lock() {
+                    *g = Some(DiskScan {
+                        at: Instant::now(),
+                        items: sc.items,
+                    });
+                }
+                scanning.store(false, Ordering::SeqCst);
+                let body = if all == 0 {
+                    "Nothing worth cleaning on disk.".to_string()
+                } else {
+                    format!(
+                        "{} can be cleaned, {} of it safely. Open the ramster menu › Clean disk.",
+                        fmt_mb(all),
+                        fmt_mb(safe)
+                    )
+                };
+                notify("ramster", &body);
+            });
+        }
+
+        /// Scan again for just these ids (fresh checks) and delete, off the main thread.
+        /// Without `confirmed`, items the fresh scan puts in the confirm tier
+        /// (a cache whose tool started since) are left alone.
+        fn spawn_clean(&self, ids: Vec<String>, label: String, confirmed: bool) {
+            if self.ivars().busy.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let busy = self.ivars().busy.clone();
+            let last = self.ivars().last_msg.clone();
+            let store = self.ivars().disk_scan.clone();
+            self.refresh_title();
+            std::thread::spawn(move || {
+                let cfg = Config::load();
+                let sc = clean::scan(&cfg, &ids);
+                let chosen = clean::select(&sc.items, &ids);
+                let n = chosen.len();
+                let mut ok = 0;
+                let mut held = 0;
+                let mut done: Vec<String> = Vec::new();
+                for it in chosen {
+                    if it.safety == CONFIRM && !confirmed {
+                        held += 1;
+                        continue;
+                    }
+                    let r = clean::execute(it);
+                    if r.ok {
+                        ok += 1;
+                        done.push(it.id.clone());
+                    }
+                }
+                let freed = match (sc.disk, clean::disk(&cfg)) {
+                    (Some(b), Some(a)) => a.free_mb.saturating_sub(b.free_mb),
+                    _ => 0,
+                };
+                if let Ok(mut g) = store.lock() {
+                    if let Some(d) = g.as_mut() {
+                        d.items.retain(|i| !done.contains(&i.id));
+                        // Show what changed tier (now "in use") under Needs your OK.
+                        for fresh in sc.items.iter().filter(|i| i.safety == CONFIRM) {
+                            if let Some(old) = d.items.iter_mut().find(|i| i.id == fresh.id) {
+                                *old = fresh.clone();
+                            }
+                        }
+                    }
+                }
+                let mut msg = if n == 0 {
+                    format!("{label}: nothing to clean anymore")
+                } else {
+                    format!("Cleaned {} of disk ({ok}/{n} items)", fmt_mb(freed))
+                };
+                if held > 0 {
+                    msg += &format!("; {held} in use right now, left for later");
+                }
+                notify("ramster", &msg);
+                if let Ok(mut g) = last.lock() {
+                    *g = Some(msg);
+                }
+                busy.store(false, Ordering::SeqCst);
+            });
         }
 
         fn alert(&self, title: &str, text: &str, buttons: &[&str], critical: bool) -> bool {
