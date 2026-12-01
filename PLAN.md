@@ -88,6 +88,18 @@ proc-janitor's grace period (we require 2 min of age).
   `ramster agents`, MCP `memory_agents` (marks the caller's own session), per-workspace history in the
   sampler and an "AI agent sessions" report section. Detached daemons (Gradle, Docker) aren't attributed.
 
+### v0.5: disk cleanup
+- A nearly full disk is a memory problem on macOS: swap files need room, and the 48 GB Mac this started on
+  had 11 GB left with 140 GB in simulators and 60 GB of DerivedData from archived Conductor workspaces.
+- `src/clean`: scanners in `catalog.rs` (caches, Xcode, simulators via `simctl -j`, Android, Gradle, IDE
+  caches, logs, Trash, Docker via `docker system df`) and `projects.rs` (build outputs of stale projects,
+  recognised by the file that recreates them). Scanners run in parallel threads; a full scan of a heavy dev
+  Mac takes ~5 s. Sizes are allocated blocks; hard links count only when every link is inside.
+- Deletion is fenced (own files, two levels below home, no symlinks) and rechecked per target right before
+  deleting; checks run for all targets of an item first, because deleting one folder touches its parent.
+- Not yet: purgeable space and Time Machine local snapshots, `brew cleanup` of old formula versions, pnpm
+  store pruning, per-project DerivedData inside projects, Linux system caches (journal, apt).
+
 ### Principles
 - Local only: no telemetry, no network.
 - Never interrupt work: busy processes are never touched, PID identity is verified, and anything a human might be

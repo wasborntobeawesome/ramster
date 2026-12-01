@@ -8,7 +8,7 @@ use ramster::analyze::rules::CONFIRM;
 use ramster::analyze::{self, act};
 use ramster::config::Config;
 use ramster::util::{ask, fmt_gb, fmt_mb, now_unix};
-use ramster::{daemon, history, mcp, setup, ui, VERSION};
+use ramster::{clean, daemon, history, mcp, setup, ui, VERSION};
 
 const USAGE: &str = "ramster: what is eating your RAM, and how to get it back.
 
@@ -19,6 +19,10 @@ Usage:
   ramster free                show the free plan (dry run)
   ramster free --safe         free every \"safe\" item (idle build daemons, orphaned MCP/LSP servers)
   ramster free <id|rule>...   free specific items (asks before \"confirm\" items unless --yes)
+  ramster clean               what can be cleaned on disk: caches, old Xcode/Android/Gradle data,
+                              unused simulators, build outputs of projects untouched for a month
+  ramster clean --safe        delete every \"safe\" item (rebuilt or downloaded again on demand)
+  ramster clean <id|rule>...  clean specific items (asks before \"confirm\" items unless --yes)
   ramster agents              memory per AI agent session and workspace (with their MCP servers,
                               builds and dev servers)
   ramster report [--hours N]  your usage behaviour over time (needs the daemon)
@@ -35,6 +39,7 @@ Usage:
 Flags:
   --json      machine-readable output (for scripts and AI agents)
   --yes       don't ask before \"confirm\" items or setup steps
+  --all       free/clean: every actionable item (with --yes: without asking)
   --dry-run   setup: show the plan only
   --force     SIGKILL processes that ignore SIGTERM
 
@@ -54,6 +59,7 @@ fn main() {
         "status" | "s" => status(json_out),
         "suggest" | "sg" => suggest(json_out),
         "free" | "f" => free(args, json_out),
+        "clean" | "c" => clean_cmd(args, json_out),
         "agents" | "ag" => agents_cmd(json_out),
         "report" | "r" => report_cmd(args, json_out),
         "rules" => rules_cmd(json_out),
@@ -100,18 +106,21 @@ fn status(json_out: bool) -> Result<(), String> {
         );
     }
     ui::mem(&s);
+    disk_warning(&Config::load());
     ui::groups(&s, 12);
     Ok(())
 }
 
 fn overview(json_out: bool) -> Result<(), String> {
-    let (s, fs) = mcp::findings(&Config::load())?;
+    let cfg = Config::load();
+    let (s, fs) = mcp::findings(&cfg)?;
     if json_out {
         return print_json(
-            &json!({"memory": mcp::mem_view(&s), "groups": &s.groups[..15.min(s.groups.len())], "findings": fs}),
+            &json!({"memory": mcp::mem_view(&s), "disk": clean::disk(&cfg), "groups": &s.groups[..15.min(s.groups.len())], "findings": fs}),
         );
     }
     ui::mem(&s);
+    disk_warning(&cfg);
     ui::groups(&s, 10);
     ui::findings(&fs, true);
     Ok(())
@@ -222,6 +231,119 @@ fn free(mut args: Vec<String>, json_out: bool) -> Result<(), String> {
             fmt_gb(a.mem.used),
             -(drop as f64) / 1024.0,
             ui::pressure_word(a.mem.pressure)
+        );
+    }
+    Ok(())
+}
+
+fn disk_warning(cfg: &Config) {
+    if let Some(d) = clean::disk(cfg).filter(|d| d.low) {
+        ui::disk_warning(&d);
+    }
+}
+
+fn clean_cmd(mut args: Vec<String>, json_out: bool) -> Result<(), String> {
+    let safe = take_flag(&mut args, "--safe");
+    let all = take_flag(&mut args, "--all");
+    let yes = take_flag(&mut args, "--yes") | take_flag(&mut args, "-y");
+    if let Some(bad) = args.iter().find(|a| a.starts_with('-')) {
+        return Err(format!("unknown flag {bad}"));
+    }
+    let mut ids = args;
+    if safe {
+        ids.push("safe".into());
+    }
+    if all {
+        ids.push("all".into());
+    }
+    let cfg = Config::load();
+    let tty = std::io::stdin().is_terminal() && !json_out;
+    if tty {
+        eprint!("{}", ui::c(ui::DIM, "Scanning disk…"));
+    }
+    let t0 = std::time::Instant::now();
+    let scan = clean::scan(&cfg, &ids);
+    if tty {
+        eprint!("\r\x1b[2K");
+    }
+    if ids.is_empty() {
+        if json_out {
+            return print_json(&json!({
+                "dry_run": true,
+                "disk": scan.disk,
+                "items": scan.items,
+                "cleanable_safe_mb": clean::sum_mb(&scan.items, clean::SAFE),
+                "scan_ms": t0.elapsed().as_millis() as u64,
+            }));
+        }
+        ui::clean(scan.disk.as_ref(), &scan.items);
+        return Ok(());
+    }
+    let chosen = clean::select(&scan.items, &ids);
+    if chosen.is_empty() {
+        if json_out {
+            return print_json(&json!({"results": [], "note": "nothing matched"}));
+        }
+        println!(
+            "Nothing to clean for {} (run `ramster clean` for current ids).",
+            ids.join(", ")
+        );
+        return Ok(());
+    }
+    let before = scan.disk.map(|d| d.free_mb);
+    let mut results = Vec::new();
+    for it in chosen {
+        if it.safety == CONFIRM && !yes {
+            let skip = if !tty {
+                Some("skipped: needs confirmation (pass --yes)")
+            } else {
+                let mut q = format!(
+                    "{} {}: {}",
+                    ui::c(ui::YELLOW, "?"),
+                    it.title,
+                    fmt_mb(it.frees_mb)
+                );
+                if !it.detail.is_empty() {
+                    q += &ui::c(ui::DIM, &format!(" ({})", it.detail));
+                }
+                q += &format!(". {}?", it.action);
+                (!ask(&q)).then_some("skipped")
+            };
+            if let Some(msg) = skip {
+                results.push(act::Outcome {
+                    id: it.id.clone(),
+                    message: msg.into(),
+                    ..Default::default()
+                });
+                continue;
+            }
+        }
+        let r = clean::execute(it);
+        if !json_out {
+            let mark = if r.ok {
+                ui::c(ui::GREEN, "✓")
+            } else {
+                ui::c(ui::RED, "✗")
+            };
+            println!(
+                "{mark} {:<44} {:>8}  {}",
+                it.title,
+                fmt_mb(it.frees_mb),
+                ui::c(ui::DIM, &r.message)
+            );
+        }
+        results.push(r);
+    }
+    let after = clean::disk(&cfg);
+    if json_out {
+        return print_json(&json!({"results": results, "disk_after": after}));
+    }
+    if let (Some(b), Some(a)) = (before, after) {
+        println!(
+            "\nDisk free: {} → {} ({:+.1} GB)",
+            fmt_mb(b),
+            fmt_mb(a.free_mb),
+            (a.free_mb as f64 - b as f64) / 1024.0
         );
     }
     Ok(())

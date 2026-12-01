@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::analyze::rules::{Finding, CONFIRM, SAFE};
 use crate::analyze::{self, act, habits, report, Snapshot};
+use crate::clean;
 use crate::config::Config;
 use crate::history;
 use crate::probe;
@@ -17,11 +18,12 @@ const LATEST_PROTOCOL: &str = "2025-11-25";
 /// Versions whose message shapes this server handles.
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "ramster reports and frees RAM on this Mac. Several agents and dev tools share one machine, so:
+const INSTRUCTIONS: &str = "ramster reports and frees RAM (and the disk space swap needs) on this machine. Several agents and dev tools share one machine, so:
 - Call memory_check before heavy work (Gradle/Xcode builds, emulators/simulators, Docker, big test suites, large installs).
 - If it says there's not enough headroom, free the \"safe\" items it lists with memory_free (idle build daemons, orphaned MCP/LSP servers). They restart on demand.
 - \"confirm\" items (emulators, Docker, GUI apps, detached processes) stop things a human may be using. Ask the user first, then call memory_free with confirm=true.
 - Never free anything just to tidy up when pressure is normal and headroom is fine.
+- Disk matters too: macOS swaps to disk. memory_status and memory_check report free disk; when it's low, or before big downloads/builds/simulator installs, call disk_scan and clean its \"safe\" items with disk_clean (caches and old build data that tools rebuild). Ask the user before \"confirm\" items (simulators, emulators, Docker images, old project build outputs). Don't clean just to tidy up when there's plenty of space.
 - memory_agents shows what each agent session (with its MCP servers, builds and dev servers) holds. When several agents share this machine, use it to decide whether to wait for another session's heavy work to finish instead of starting yours.";
 
 fn tools() -> Value {
@@ -62,6 +64,21 @@ fn tools() -> Value {
             "description": "Memory per AI agent session (Claude Code, Codex, Cursor agent, Gemini CLI, ...) and per workspace: each session's CLI plus the MCP servers, language servers, builds and dev servers it started. The session this server runs in is marked current. Read-only; takes about half a second.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "disk_scan",
+            "description": "Free disk space and what can be cleaned: package-manager caches, Xcode DerivedData of deleted or old projects, unused simulators and runtimes, Android emulator snapshots and system images, old Gradle versions, Docker build cache, build outputs of projects untouched for a month. Each item has an id, safety tier (safe | confirm | info) and size. Read-only; takes a few seconds.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "disk_clean",
+            "description": "Delete items from disk_scan. ids may be item ids (stale-builds:shop), rule names (npm-cache, xcode-derived-data), or [\"safe\"] for every safe item. 'confirm' items require confirm=true, which you may only pass after the user agreed.",
+            "inputSchema": {"type": "object", "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}},
+                "confirm": {"type": "boolean", "description": "the user explicitly approved deleting confirm-tier items"}
+            }, "required": ["ids"]},
+            "annotations": {"destructiveHint": true}
         },
         {
             "name": "memory_report",
@@ -144,7 +161,9 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
         "memory_status" => {
             let s = analyze::take(Duration::ZERO)?;
             let top = args.get("top").and_then(Value::as_u64).unwrap_or(15) as usize;
-            Ok(json!({"memory": mem_view(&s), "groups": &s.groups[..top.min(s.groups.len())]}))
+            Ok(
+                json!({"memory": mem_view(&s), "disk": clean::disk(&cfg), "groups": &s.groups[..top.min(s.groups.len())]}),
+            )
         }
         "memory_suggest" => {
             let (s, fs) = findings(&cfg)?;
@@ -157,15 +176,7 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
             args.get("need_mb").and_then(Value::as_i64).unwrap_or(0),
         ),
         "memory_free" => {
-            let ids: Vec<String> = args
-                .get("ids")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ids = str_list(args.get("ids"));
             let confirm = args
                 .get("confirm")
                 .and_then(Value::as_bool)
@@ -177,6 +188,23 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
             let s = analyze::take(Duration::from_millis(500))?;
             let a = analyze::agents::account(&s, Some(std::process::id() as i32));
             Ok(json!({"memory": mem_view(&s), "agents": a}))
+        }
+        "disk_scan" => {
+            let sc = clean::scan(&cfg, &[]);
+            Ok(json!({
+                "disk": sc.disk,
+                "items": sc.items,
+                "cleanable_safe_mb": clean::sum_mb(&sc.items, SAFE),
+                "cleanable_confirm_mb": clean::sum_mb(&sc.items, CONFIRM),
+            }))
+        }
+        "disk_clean" => {
+            let ids = str_list(args.get("ids"));
+            let confirm = args
+                .get("confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            disk_clean(&cfg, &ids, confirm)
         }
         "memory_report" => {
             let hours = args
@@ -194,6 +222,45 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
         }
         _ => Err(format!("unknown tool {name:?}")),
     }
+}
+
+fn str_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn disk_clean(cfg: &Config, ids: &[String], confirm: bool) -> Result<Value, String> {
+    if ids.is_empty() {
+        return Err("ids is required (item ids, rule names, or \"safe\")".into());
+    }
+    let sc = clean::scan(cfg, ids);
+    let mut results = Vec::new();
+    let mut need_confirm: Vec<&clean::Item> = Vec::new();
+    for it in clean::select(&sc.items, ids) {
+        if it.safety == CONFIRM && !confirm {
+            need_confirm.push(it);
+        } else {
+            results.push(clean::execute(it));
+        }
+    }
+    let mut out = json!({"results": results});
+    if results.is_empty() && need_confirm.is_empty() {
+        out["note"] = json!("nothing matched; call disk_scan for current ids");
+    }
+    if !need_confirm.is_empty() {
+        out["needs_confirmation"] = json!(need_confirm);
+        out["note"] = json!("These delete things the user may still want. Ask the user, then call again with confirm=true.");
+    }
+    if let (Some(b), Some(a)) = (sc.disk, clean::disk(cfg)) {
+        out["disk_freed_mb"] = json!(a.free_mb.saturating_sub(b.free_mb));
+        out["disk_after"] = json!(a);
+    }
+    Ok(out)
 }
 
 /// CPU-measured snapshot with history attached, plus findings.
@@ -285,10 +352,13 @@ fn check(cfg: &Config, need: i64) -> Result<Value, String> {
     let (s, fs) = findings(cfg)?;
     let head = headroom_mb(&s);
     let ok = need <= head && s.mem.pressure < 4;
+    let disk = clean::disk(cfg);
     if ok {
-        return Ok(
-            json!({"ok": true, "need_mb": need, "headroom_mb": head, "memory": mem_view(&s), "advice": "Enough headroom. Go ahead."}),
-        );
+        let mut out = json!({"ok": true, "need_mb": need, "headroom_mb": head, "memory": mem_view(&s), "disk": disk, "advice": "Enough headroom. Go ahead."});
+        if disk.is_some_and(|d| d.low) {
+            out["advice"] = json!("Enough RAM, but disk is nearly full: swap and builds can fail. Consider disk_scan and cleaning its safe items first.");
+        }
+        return Ok(out);
     }
     let gap = need - head;
     let mut plan: Vec<&Finding> = Vec::new();
@@ -302,7 +372,7 @@ fn check(cfg: &Config, need: i64) -> Result<Value, String> {
         }
     }
     Ok(json!({
-        "ok": false, "need_mb": need, "headroom_mb": head, "gap_mb": gap, "memory": mem_view(&s),
+        "ok": false, "need_mb": need, "headroom_mb": head, "gap_mb": gap, "memory": mem_view(&s), "disk": disk,
         "plan": plan, "plan_frees_mb": planned,
         "advice": "Not enough headroom. Free the safe items in plan with memory_free; ask the user before any confirm item."
     }))
@@ -393,6 +463,8 @@ mod tests {
                 "memory_suggest",
                 "memory_free",
                 "memory_agents",
+                "disk_scan",
+                "disk_clean",
                 "memory_report"
             ]
         );

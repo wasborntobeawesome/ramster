@@ -12,6 +12,11 @@ build daemons, emulators, Docker and three browsers on one Mac (or Linux box) at
   leftovers and Electron apps. Add your own with [rule packs](#custom-rules).
 - **Frees memory safely**: three tiers (`safe`, `confirm`, `info`). It never touches a busy process, and before
   every signal it checks the process start time so a reused PID is never hit.
+- **Cleans the disk too**: `ramster clean` finds caches and build data that tools rebuild on demand: Xcode
+  DerivedData of deleted projects (archived Conductor workspaces included), unused simulators and runtimes,
+  Android emulator snapshots and system images, old Gradle versions, the Docker build cache, package-manager
+  caches, and `node_modules`/`target`/`build` of projects you haven't touched in a month. macOS swaps to disk,
+  so a nearly full disk turns memory pressure into hangs.
 - **Learns your habits**: a tiny background sampler (~4.6 MB RAM, ~3 MB of history a day) shows what you keep open
   and forget, what pressure looks like across the day, and what to change. It learns when your apps usually
   sit idle ("the Android emulator is usually idle after 19:00") and reminds you at that time.
@@ -91,6 +96,9 @@ ramster suggest              # every finding with id, tier, size, reason and a p
 ramster free --safe          # free all safe items (idle build daemons, orphaned MCP/LSP servers, ...)
 ramster free docker          # free by id or rule name; asks before "confirm" items
 ramster free --all --yes     # everything actionable, no questions
+ramster clean                # disk: what can be cleaned, by tier (nothing is deleted)
+ramster clean --safe         # delete caches and build data that are rebuilt on demand
+ramster clean simulator-devices stale-builds   # by id or rule; asks before "confirm" items
 ramster agents               # memory per AI agent session and workspace
 ramster report --hours 24    # behaviour: pressure over the day, heaviest and "forgotten" apps, agent
                              # sessions, learned habits, advice
@@ -123,6 +131,63 @@ NEEDS YOUR OK · 14.9 GB  stops something you may be using · ramster free <id>
 | `info` | advice only | browser memory, duplicate MCP servers, agent sessions, missing Gradle idle timeout, JetBrains IDEs, editor extension hosts (with the heaviest language servers named), Electron apps |
 
 Busy processes (CPU above about 2% right now, or above 1% in recent history) are never suggested.
+
+## Disk cleanup
+
+```sh
+ramster clean               # or --json; MCP: disk_scan
+ramster clean --safe        # everything in the safe tier
+ramster clean <id|rule>...  # e.g. xcode-derived-data, stale-builds:code-shop; asks before "confirm" items
+```
+
+```
+Disk 11.1 GB free of 926.4 GB (99% used) · low: macOS needs free disk for swap
+
+SAFE TO CLEAN · 102.2 GB  rebuilt or downloaded again on demand · ramster clean --safe
+  58.6 GB   Xcode build data of 21 old projects  [xcode-derived-data]
+            21 for projects that no longer exist (21 archived Conductor workspaces)
+  17.8 GB   Docker build cache  [docker-build-cache]
+  6.6 GB    Debug symbols for 1 old device OS version  [xcode-device-support]
+  5.0 GB    Quick Boot snapshots of 2 emulators  [android-avd-snapshots]
+  ...
+NEEDS YOUR OK · 117.2 GB  deletes something you may still want · ramster clean <id>
+  56.8 GB   25 simulators unused for 30+ days  [simulator-devices]
+  35.9 GB   4 simulator runtimes you no longer use  [simulator-runtimes]
+  11.4 GB   Docker images no container uses  [docker-images]
+  456 MB    DailyXP/composeApp: build outputs, untouched 512 days  [stale-builds:androidstudioprojects-dailyxp-composeapp]
+```
+
+A full scan takes about 5 seconds; cleaning by id only runs the scanners that can match it.
+
+| tier | what |
+|---|---|
+| `safe` | package-manager caches (npm, Yarn, pnpm metadata, Bun, Homebrew, pip, uv, Cargo, Go, CocoaPods, SwiftPM, node-gyp, Deno, Electron), Xcode DerivedData of projects that no longer exist or weren't opened for `stale_days`, old iOS DeviceSupport versions (newest per device kept), simulators whose runtime is gone, simulator and Xcode caches, Quick Boot snapshots of emulators that aren't running, Gradle versions unused for `stale_days`, caches of IDE versions you upgraded from, app logs older than 2 weeks, the Docker build cache |
+| `confirm` | simulators unused for `stale_days` (with their apps and data), simulator runtimes not used since (superseded builds or no device left), unused or orphaned Android emulators, system images no emulator uses, older Gradle versions not used this week, unused Docker images, stopped containers, Playwright/Puppeteer/Cypress browsers, the Trash, and build outputs of projects untouched for `stale_days` |
+| `info` | pnpm store, Go module cache, Maven repository, Hugging Face cache, Ollama models, Rust toolchains, Xcode archives, unused Docker volumes: sizes and the command to prune them yourself |
+
+A safe cache whose tool is running right now (an `npm install`, a Gradle daemon of that version, a running
+emulator, `xcodebuild`) moves to `confirm` or is skipped. Projects with build outputs are searched in
+`~/Developer`, `~/Projects`, `~/code`, `~/src`, `~/AndroidStudioProjects`, `~/conductor/workspaces` and
+similar (or `clean_roots`); `node_modules`, `target`, `build`, `.gradle`, `.dart_tool`, `.venv`, `Pods`, `.next`
+and friends count only next to the file that recreates them (`package.json`, `Cargo.toml`, `build.gradle`,
+`pubspec.yaml`, `Podfile`, a `pyvenv.cfg` inside), and a project counts as untouched when neither its files
+nor its git index, HEAD or reflog changed and no process is working in it. Files are checked up to four
+folders deep; a project is the git repository or worktree, or without git the folder holding the
+`package.json`/`build.gradle`. Ids come from the project's path (`stale-builds:code-shop` for `~/code/shop`),
+so an id you approved never points at another project later.
+
+Deleting is fenced: only your own files at least two folders below your home folder, never through a symlink
+(nor inside a symlinked folder such as a `~/.gradle` that points to another disk), and right before deleting
+ramster checks again that each folder is still unused (the project wasn't opened or committed to, the deleted
+workspace didn't come back, no process works in it). System images count as used by every registered
+emulator, wherever its folder is; if one can't be read, none are offered. In the menu bar, a safe item that
+became busy since the scan is left for later instead of deleted. Simulators, runtimes and Docker are cleaned with their own tools
+(`xcrun simctl delete`, `docker builder prune`). Sizes count allocated blocks; files hard-linked from outside
+(uv, pnpm) don't count, APFS clones may.
+
+The menu bar shows free disk and a **Clean disk** submenu after **Find disk space to clean…**; the background
+sampler notifies you (at most every 12 hours, also across restarts) when free disk drops below
+`min_free_disk_gb`. That warning has its own timer and never holds back a memory-pressure notification.
 
 ## Let your AI agents use it (MCP)
 
@@ -157,7 +222,8 @@ codex mcp add ramster -- ~/.local/bin/ramster mcp                           # Co
 ```
 
 Tools: `memory_status`, `memory_check {need_mb}`, `memory_suggest`, `memory_free {ids, confirm}`, `memory_agents`,
-`memory_report {hours}`. `memory_agents` marks the session the server runs in as `current`, so an agent can see
+`disk_scan`, `disk_clean {ids, confirm}`, `memory_report {hours}`. `memory_status` and `memory_check` include
+free disk, and `memory_check` says so when it's low. `memory_agents` marks the session the server runs in as `current`, so an agent can see
 what it holds itself and what the other sessions on the machine hold.
 The server tells agents to call `memory_check` before heavy work, to free only `safe` items on their own,
 and to ask you before anything in the `confirm` tier. `memory_free` refuses `confirm` items unless `confirm=true`.
@@ -201,11 +267,17 @@ Before starting memory-heavy work (Gradle/Xcode builds, emulators, Docker, big t
   "auto_free_safe": false,
   "habit_hints": true,
   "never_touch": ["my-important-server"],
-  "quit_candidates": []
+  "quit_candidates": [],
+  "stale_days": 30,
+  "min_free_disk_gb": 20,
+  "clean_roots": ["~/code", "~/work"]
 }
 ```
 
-`never_touch` matches app names, process names and command lines (case-insensitive substring).
+`never_touch` matches app names, process names and command lines (case-insensitive substring), and for
+`ramster clean` item ids and paths (written either as `~/work/legacy` or `/Users/me/work/legacy`). `stale_days` is when projects, simulators and caches count as unused
+(minimum 7), `min_free_disk_gb` when the disk counts as low, and `clean_roots` where `ramster clean` looks
+for projects (default: the usual code folders in your home).
 
 ## Custom rules
 
@@ -340,7 +412,8 @@ make icon                                        # regenerate packaging/ramster.
 ```
 
 Layout: `src/lib.rs` (core library), `src/probe` (OS backends: `macos.rs`, `linux.rs` + `procfs.rs` parsers), `src/analyze` (grouping, rules in
-`rules.rs` and `devtools.rs`, rules.d in `custom.rs`, actions, report), `src/mcp.rs`, `src/daemon.rs` (sampler + launchd/systemd), `src/history.rs`, `src/ui.rs` (terminal output),
+`rules.rs` and `devtools.rs`, rules.d in `custom.rs`, actions, report), `src/clean` (disk cleanup: guarded
+deletion in `mod.rs`, what it knows in `catalog.rs`, stale projects in `projects.rs`), `src/mcp.rs`, `src/daemon.rs` (sampler + launchd/systemd), `src/history.rs`, `src/ui.rs` (terminal output),
 `src/main.rs` (CLI), `src/setup.rs` (`ramster setup`), `src/bin/ramster-bar.rs` (menu bar app),
 `packaging/` (Info.plist, icon generator, Homebrew formula and cask), `contrib/rules.d` (example rule packs),
 `.github/workflows/` (CI, release).

@@ -23,6 +23,14 @@ pub struct Config {
     pub habit_hints: bool,
     /// Never suggest anything whose app, name or command line contains one of these.
     pub never_touch: Vec<String>,
+    /// `ramster clean`: projects, simulators and caches untouched this many days count as stale.
+    pub stale_days: u32,
+    /// Warn (CLI, menu bar, daemon notification) when free disk drops below this.
+    pub min_free_disk_gb: u32,
+    /// `ramster clean`: folders searched for projects with old build outputs;
+    /// empty = ~/Developer, ~/Projects, ~/code, ~/src, ~/conductor/workspaces and the like.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clean_roots: Vec<String>,
     /// GUI apps ramster may suggest quitting when idle; empty = any not built-in excluded.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quit_candidates: Vec<String>,
@@ -44,6 +52,9 @@ impl Default for Config {
             auto_free_safe: false,
             habit_hints: true,
             never_touch: Vec::new(),
+            stale_days: 30,
+            min_free_disk_gb: 20,
+            clean_roots: Vec::new(),
             quit_candidates: Vec::new(),
             custom_rules: Vec::new(),
             rule_errors: Vec::new(),
@@ -77,6 +88,7 @@ impl Config {
         c.interval_sec = c.interval_sec.max(10);
         c.retention_days = c.retention_days.max(1);
         c.idle_minutes = c.idle_minutes.max(1);
+        c.stale_days = c.stale_days.max(7);
         (c.custom_rules, c.rule_errors) = custom::load(&rules_dir());
         c
     }
