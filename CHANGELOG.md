@@ -3,6 +3,12 @@
 ## Unreleased
 
 **macOS app**
+- Clearer menu: a plain-language status ("Memory is tight", "Disk is almost full") with what it means,
+  then "Free up memory", "Free up disk space" and "What's using memory", each with one main button.
+  The disk is checked automatically and the open menu updates live; cleaning everything safe shows the
+  list first. Settings moved to a submenu, and "Turn on notifications…" appears when they're off.
+- Results of your own clicks show in the menu instead of a Script Editor banner when notifications
+  are off.
 - New icon: a memory chip whose face is a screen of falling green code.
 - Notifications come from ramster.app (name, icon, click opens the menu) instead of Script Editor:
   the menu bar app posts them with UserNotifications, and the sampler hands its notifications to

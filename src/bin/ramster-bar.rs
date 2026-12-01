@@ -33,7 +33,7 @@ fn main() {
 mod bar {
     use std::cell::RefCell;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -50,8 +50,9 @@ mod bar {
         NSTextAlignment, NSTextTab, NSVariableStatusItemLength,
     };
     use objc2_foundation::{
-        NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSError, NSObject,
-        NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
+        NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSError,
+        NSMutableAttributedString, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes,
+        NSString, NSTimer,
     };
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
     use objc2_user_notifications::{
@@ -68,7 +69,17 @@ mod bar {
     use ramster::{clean, daemon, history, mcp, probe};
 
     const TAB_STOP: f64 = 300.0;
-    const TOP_APPS: usize = 8;
+    const TOP_APPS: usize = 6;
+    /// Safe memory items listed under "Free … now".
+    const SAFE_SHOWN: usize = 4;
+    /// The disk is checked again when the menu opens and the last check is older.
+    const DISK_STALE: Duration = Duration::from_secs(3600);
+    /// A "✓ Freed …" result stays in the menu this long.
+    const RESULT_SHOWN: Duration = Duration::from_secs(15 * 60);
+    /// Notification permission, as last asked (NOTIF_*).
+    const NOTIF_UNKNOWN: u8 = 0;
+    const NOTIF_ON: u8 = 1;
+    const NOTIF_OFF: u8 = 2;
 
     /// Last disk cleanup scan, shown in the "Clean disk" submenu.
     struct DiskScan {
@@ -86,11 +97,17 @@ mod bar {
         item: RefCell<Option<Retained<NSStatusItem>>>,
         state: RefCell<State>,
         busy: Arc<AtomicBool>,
-        last_msg: Arc<Mutex<Option<String>>>,
+        /// Result of the last free/clean, shown at the top of the menu for a while.
+        last_msg: Arc<Mutex<Option<(String, Instant)>>>,
         scanning: Arc<AtomicBool>,
         disk_scan: Arc<Mutex<Option<DiskScan>>>,
         /// The menu is showing (a notification click must not toggle it shut).
         menu_open: std::cell::Cell<bool>,
+        /// Set by background work when it finishes; an open menu then rebuilds.
+        dirty: Arc<AtomicBool>,
+        /// Checks `dirty` while the menu is open.
+        live: RefCell<Option<Retained<NSTimer>>>,
+        notif: Arc<AtomicU8>,
     }
 
     define_class!(
@@ -133,7 +150,37 @@ mod bar {
 
             #[unsafe(method(cleanSafe:))]
             fn clean_safe(&self, _sender: &NSMenuItem) {
-                self.spawn_clean(vec!["safe".into()], "safe items".into(), false);
+                if self.confirm_clean_safe() {
+                    self.spawn_clean(vec!["safe".into()], "safe items".into(), false);
+                }
+            }
+
+            #[unsafe(method(openNotificationSettings:))]
+            fn open_notification_settings(&self, _sender: &NSMenuItem) {
+                if self.ivars().notif.load(Ordering::Relaxed) == NOTIF_UNKNOWN {
+                    request_authorization();
+                } else {
+                    let _ = run_cmd(
+                        Duration::from_secs(5),
+                        "/usr/bin/open",
+                        &["x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=dev.ramster.bar"],
+                    );
+                }
+            }
+
+            #[unsafe(method(liveTick:))]
+            fn live_tick(&self, _timer: &NSTimer) {
+                if self.ivars().dirty.swap(false, Ordering::SeqCst) {
+                    let menu = self
+                        .ivars()
+                        .item
+                        .borrow()
+                        .as_ref()
+                        .and_then(|i| i.menu(self.mtm()));
+                    if let Some(menu) = menu {
+                        self.rebuild(&menu);
+                    }
+                }
             }
 
             #[unsafe(method(cleanOne:))]
@@ -217,11 +264,22 @@ mod bar {
             #[unsafe(method(menuWillOpen:))]
             fn menu_will_open(&self, _menu: &NSMenu) {
                 self.ivars().menu_open.set(true);
+                // While open, pick up finished disk checks and results right away.
+                let t = unsafe {
+                    NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                        0.5, self.target(), sel!(liveTick:), None, true,
+                    )
+                };
+                unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&t, NSRunLoopCommonModes) };
+                *self.ivars().live.borrow_mut() = Some(t);
             }
 
             #[unsafe(method(menuDidClose:))]
             fn menu_did_close(&self, _menu: &NSMenu) {
                 self.ivars().menu_open.set(false);
+                if let Some(t) = self.ivars().live.borrow_mut().take() {
+                    t.invalidate();
+                }
             }
         }
     );
@@ -369,6 +427,83 @@ mod bar {
         it
     }
 
+    /// Several differently colored pieces on one line (each like `styled`), so
+    /// color can mark a dot or a tag while the text stays readable.
+    fn parts(pieces: &[(&str, Option<&NSColor>, bool)], size: f64) -> Retained<NSAttributedString> {
+        let out = NSMutableAttributedString::new();
+        for (text, color, bold) in pieces {
+            out.appendAttributedString(&styled(text, *color, *bold, size));
+        }
+        Retained::into_super(out)
+    }
+
+    /// A disabled one-line note in a smaller font.
+    fn small(mtm: MainThreadMarker, text: &str, color: &NSColor) -> Retained<NSMenuItem> {
+        let it = item(mtm, "", None, "");
+        it.setAttributedTitle(Some(&styled(text, Some(color), false, 12.0)));
+        it.setEnabled(false);
+        it
+    }
+
+    struct Status {
+        title: String,
+        detail: Vec<String>,
+        level: u8, // 0 fine, 1 warning, 2 critical
+    }
+
+    impl Status {
+        fn color(&self) -> Retained<NSColor> {
+            match self.level {
+                2 => NSColor::systemRedColor(),
+                1 => NSColor::systemOrangeColor(),
+                _ => NSColor::systemGreenColor(),
+            }
+        }
+    }
+
+    /// The menu's first line, in plain words, and what it means.
+    fn status_text(m: &probe::Mem, disk: Option<&clean::Disk>) -> Status {
+        let low_disk = disk.filter(|d| d.low);
+        let (mut title, mut detail, mut level) = match m.pressure {
+            p if p >= 4 => (
+                "Memory is very low".to_string(),
+                vec![
+                    "Your Mac is moving memory to disk and will feel slow.".to_string(),
+                    "Free some memory below.".to_string(),
+                ],
+                2,
+            ),
+            p if p >= 2 => (
+                "Memory is tight".to_string(),
+                vec![
+                    format!("macOS is squeezing {} to make room.", fmt_gb(m.compressed)),
+                    "That costs speed; freeing memory below helps.".to_string(),
+                ],
+                1,
+            ),
+            _ => ("Your Mac is in good shape".to_string(), Vec::new(), 0),
+        };
+        if let Some(d) = low_disk {
+            let line = format!(
+                "Only {} of disk left; macOS needs room to swap.",
+                fmt_mb(d.free_mb)
+            );
+            if level == 0 {
+                title = "Disk is almost full".into();
+                detail = vec![line, "Free up disk space below.".into()];
+                level = 1;
+            } else {
+                title += ", disk almost full";
+                detail.insert(1, line);
+            }
+        }
+        Status {
+            title,
+            detail,
+            level,
+        }
+    }
+
     /// "Gradle daemon 9.8.2 · up 35m" so identical titles are distinguishable.
     fn with_age(f: &Finding) -> String {
         match f.detail.split(", ").find_map(|p| p.strip_prefix("up ")) {
@@ -406,13 +541,15 @@ mod bar {
         }
     }
 
-    /// Post a notification (any thread; may wait a few seconds, so call it off
-    /// the main thread). As ramster.app when notifications are allowed; else,
-    /// and when posting fails, through AppleScript, so it is never lost (it
-    /// then shows as Script Editor's).
-    fn notify(title: &str, body: &str) {
-        if !(in_app_bundle() && authorized() == Some(true) && post(title, body)) {
-            applescript_notify(title, body);
+    /// The result of something you started from the menu (off the main thread).
+    /// As a ramster notification when they're allowed; otherwise only in the
+    /// menu ("✓ …" at the top). No Script Editor banner for your own clicks.
+    fn notify_result(title: &str, body: &str) {
+        if in_app_bundle() && authorized() == Some(true) && post(title, body) {
+            return;
+        }
+        if !in_app_bundle() {
+            applescript_notify(title, body); // dev build without a bundle
         }
     }
 
@@ -545,6 +682,9 @@ mod bar {
                 scanning: Arc::new(AtomicBool::new(false)),
                 disk_scan: Arc::new(Mutex::new(None)),
                 menu_open: std::cell::Cell::new(false),
+                dirty: Arc::new(AtomicBool::new(false)),
+                live: RefCell::new(None),
+                notif: Arc::new(AtomicU8::new(NOTIF_UNKNOWN)),
             });
             unsafe { msg_send![super(this), init] }
         }
@@ -631,79 +771,70 @@ mod bar {
             };
             st.baseline = Some((daemon::slim(&snap.procs), Instant::now()));
             let m = &snap.mem;
-            let pcolor = pressure_color(m.pressure);
+            let sub = NSColor::secondaryLabelColor();
+            let disk = clean::disk(&cfg);
+            let busy = self.ivars().busy.load(Ordering::Relaxed);
+            self.refresh_notif();
+            // Check the disk in the background when the last check is old;
+            // the open menu updates when it's done.
+            let stale = self
+                .ivars()
+                .disk_scan
+                .lock()
+                .map(|g| g.as_ref().is_none_or(|d| d.at.elapsed() > DISK_STALE))
+                .unwrap_or(false);
+            if stale && !busy {
+                self.spawn_scan();
+            }
 
-            // Header
+            // ---- Status: one sentence, then what it means.
+            let st_line = status_text(m, disk.as_ref());
             let head = item(mtm, "", None, "");
-            head.setAttributedTitle(Some(&styled(
-                &format!(
-                    "Memory {} / {}\t{}",
-                    fmt_gb(m.used),
-                    fmt_gb(m.total),
-                    probe::pressure_name(m.pressure)
-                ),
-                pcolor.as_deref(),
-                true,
-                0.0,
+            head.setAttributedTitle(Some(&parts(
+                &[
+                    ("● ", Some(&st_line.color()), true),
+                    (&st_line.title, None, true),
+                ],
+                14.0,
             )));
             menu.addItem(&head);
-            let sub = NSColor::secondaryLabelColor();
-            let detail = item(mtm, "", None, "");
-            detail.setAttributedTitle(Some(&styled(
-                &format!(
-                    "Compressed {} · swap {} · free {}",
-                    fmt_gb(m.compressed),
-                    fmt_gb(m.swap_used),
-                    fmt_mb(mcp::headroom_mb(&snap).max(0) as u64)
-                ),
-                Some(&sub),
-                false,
-                12.0,
-            )));
-            menu.addItem(&detail);
-            let disk = clean::disk(&cfg);
-            if let Some(d) = &disk {
-                let line = item(mtm, "", None, "");
-                let orange = NSColor::systemOrangeColor();
-                line.setAttributedTitle(Some(&styled(
-                    &format!(
-                        "Disk {} free{}",
-                        fmt_mb(d.free_mb),
-                        if d.low {
-                            " · low, swap needs room"
-                        } else {
-                            ""
-                        }
-                    ),
-                    Some(if d.low { &orange } else { &sub }),
-                    false,
-                    12.0,
-                )));
-                menu.addItem(&line);
+            for line in &st_line.detail {
+                menu.addItem(&small(mtm, line, &sub));
             }
-            if self.ivars().busy.load(Ordering::Relaxed) {
-                menu.addItem(&row(mtm, "Working…", "", Some(&sub)));
-            } else if let Some(msg) = self.ivars().last_msg.lock().ok().and_then(|g| g.clone()) {
-                menu.addItem(&row(
-                    mtm,
-                    &format!("✓ {msg}"),
-                    "",
-                    Some(&NSColor::systemGreenColor()),
-                ));
-            }
-
-            // Top apps
-            menu.addItem(&NSMenuItem::separatorItem(mtm));
-            menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
-                &ns("Top memory users"),
+            let facts = small(
                 mtm,
-            ));
-            for g in snap.groups.iter().take(TOP_APPS) {
-                menu.addItem(&row(mtm, &g.name, &fmt_mb(g.mb), None));
+                &format!(
+                    "Memory {} of {} used{}",
+                    fmt_gb(m.used),
+                    fmt_gb(m.total),
+                    disk.as_ref()
+                        .map(|d| format!(" · Disk {} free", fmt_mb(d.free_mb)))
+                        .unwrap_or_default()
+                ),
+                &sub,
+            );
+            facts.setToolTip(Some(&ns(&format!(
+                "Compressed: {} (memory macOS squeezed to make room; costs speed)\nSwap: {} (memory moved to disk; slow)\nAvailable without slowing down: {}",
+                fmt_gb(m.compressed),
+                fmt_gb(m.swap_used),
+                fmt_mb(mcp::headroom_mb(&snap).max(0) as u64)
+            ))));
+            menu.addItem(&facts);
+            if busy {
+                menu.addItem(&small(mtm, "Working on it…", &sub));
+            } else if let Some((msg, at)) =
+                self.ivars().last_msg.lock().ok().and_then(|g| g.clone())
+            {
+                if at.elapsed() < RESULT_SHOWN {
+                    menu.addItem(&small(
+                        mtm,
+                        &format!("✓ {msg}"),
+                        &NSColor::systemGreenColor(),
+                    ));
+                }
             }
-            self.add_agents(menu, &snap);
 
-            // Actions
+            // ---- Free up memory.
             let safe: Vec<(usize, &Finding)> = fs
                 .iter()
                 .enumerate()
@@ -714,26 +845,32 @@ mod bar {
                 .enumerate()
                 .filter(|(_, f)| f.safety == CONFIRM && f.actionable())
                 .collect();
-            let info: Vec<&Finding> = fs
+            let tips: Vec<&Finding> = fs
                 .iter()
                 .filter(|f| f.safety == INFO || !f.actionable())
                 .collect();
-            let busy = self.ivars().busy.load(Ordering::Relaxed);
-
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
+                &ns("Free up memory"),
+                mtm,
+            ));
+            if safe.is_empty() && confirm.is_empty() {
+                menu.addItem(&small(mtm, "Nothing to free right now", &sub));
+            }
             if !safe.is_empty() {
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
                 let total: u64 = safe.iter().map(|(_, f)| f.frees_mb).sum();
                 let it = self.action_item("", sel!(freeSafe:), "f");
-                it.setAttributedTitle(Some(&styled(
-                    &format!("Free {} safely\t{} items", fmt_mb(total), safe.len()),
-                    Some(&NSColor::systemGreenColor()),
-                    true,
+                it.setAttributedTitle(Some(&parts(
+                    &[
+                        (&format!("Free {} now", fmt_mb(total)), None, true),
+                        ("\tsafe", Some(&NSColor::systemGreenColor()), true),
+                    ],
                     0.0,
                 )));
                 it.setEnabled(!busy);
-                it.setToolTip(Some(&ns("Idle build daemons, orphaned MCP/LSP servers and the like. They restart on demand.")));
+                it.setToolTip(Some(&ns("Stops things nobody is using that start again by themselves when needed: idle build daemons, leftover AI agent helpers and the like. Nothing is lost.")));
                 menu.addItem(&it);
-                for (i, f) in &safe {
+                for (i, f) in safe.iter().take(SAFE_SHOWN) {
                     let r = self.action_item("", sel!(freeOne:), "");
                     r.setAttributedTitle(Some(&styled(
                         &format!("{}\t{}", with_age(f), fmt_mb(f.frees_mb)),
@@ -747,13 +884,15 @@ mod bar {
                     r.setToolTip(Some(&ns(&format!("{}\n{}", f.detail, f.action))));
                     menu.addItem(&r);
                 }
+                if safe.len() > SAFE_SHOWN {
+                    let more = small(mtm, &format!("and {} more", safe.len() - SAFE_SHOWN), &sub);
+                    more.setIndentationLevel(1);
+                    menu.addItem(&more);
+                }
             }
             if !confirm.is_empty() {
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-                menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
-                    &ns("Needs your OK"),
-                    mtm,
-                ));
+                let hint = small(mtm, "Might be in use, so ramster asks first:", &sub);
+                menu.addItem(&hint);
                 for (i, f) in &confirm {
                     let r = self.action_item("", sel!(freeOne:), "");
                     r.setAttributedTitle(Some(&styled(
@@ -772,63 +911,50 @@ mod bar {
                     menu.addItem(&r);
                 }
             }
-            if !info.is_empty() {
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-                let adv = item(mtm, &format!("Advice ({})", info.len()), None, "");
+
+            // ---- Free up disk space.
+            self.add_disk(menu, disk.is_some_and(|d| d.low));
+
+            // ---- What's using memory.
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
+                &ns("What's using memory"),
+                mtm,
+            ));
+            let a = agents::account(&snap, None);
+            for g in snap
+                .groups
+                .iter()
+                // The sessions row below covers it, per session.
+                .filter(|g| a.sessions.is_empty() || g.name != "AI agents")
+                .take(TOP_APPS)
+            {
+                menu.addItem(&row(mtm, &g.name, &fmt_mb(g.mb), None));
+            }
+            self.add_agents(menu, &a);
+
+            // ---- Tips, report, settings.
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            if !tips.is_empty() {
+                let adv = item(mtm, &format!("Tips ({})", tips.len()), None, "");
                 let submenu = NSMenu::new(mtm);
                 submenu.setAutoenablesItems(false);
-                for f in &info {
+                for f in &tips {
                     let r = item(mtm, &f.title, None, "");
                     r.setEnabled(true);
+                    submenu.addItem(&r);
                     if !f.tip.is_empty() {
                         r.setToolTip(Some(&ns(&f.tip)));
-                        let tip = item(mtm, &format!("→ {}", f.tip), None, "");
+                        let tip = small(mtm, &format!("→ {}", f.tip), &sub);
                         tip.setIndentationLevel(1);
-                        tip.setEnabled(false);
-                        submenu.addItem(&r);
                         submenu.addItem(&tip);
-                    } else {
-                        submenu.addItem(&r);
                     }
                 }
                 adv.setSubmenu(Some(&submenu));
                 menu.addItem(&adv);
             }
-            if fs.is_empty() {
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-                menu.addItem(&row(mtm, "Nothing obvious to free", "", Some(&sub)));
-            }
-
-            self.add_disk(menu, disk.is_some_and(|d| d.low));
-
-            // Footer
-            menu.addItem(&NSMenuItem::separatorItem(mtm));
             menu.addItem(&self.action_item("Usage report…", sel!(showReport:), "r"));
-            let sampler = self.action_item(
-                "Learn my habits (background sampler)",
-                sel!(toggleSampler:),
-                "",
-            );
-            sampler.setState(if daemon::agent_installed() { 1 } else { 0 });
-            sampler.setToolTip(Some(&ns("Samples memory once a minute (~5 MB RAM) so ramster can spot what you leave open and idle.")));
-            menu.addItem(&sampler);
-            let login = self.action_item("Launch at login", sel!(toggleLoginItem:), "");
-            let status = login_status();
-            match status {
-                None => {
-                    login.setEnabled(false);
-                    login.setToolTip(Some(&ns("Only available when ramster runs from ramster.app (make app), not from a bare binary.")));
-                }
-                Some(s) if s == SMAppServiceStatus::Enabled => login.setState(1),
-                Some(s) if s == SMAppServiceStatus::RequiresApproval => {
-                    login.setState(-1); // mixed
-                    login.setToolTip(Some(&ns(
-                        "Waiting for your approval in System Settings › General › Login Items.",
-                    )));
-                }
-                Some(_) => login.setState(0),
-            }
-            menu.addItem(&login);
+            let status = self.add_settings(menu);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             menu.addItem(&self.action_item("Quit ramster", sel!(quit:), "q"));
 
@@ -846,12 +972,103 @@ mod bar {
             self.refresh_title();
         }
 
+        /// Notifications (only when off), then a Settings submenu.
+        fn add_settings(&self, menu: &NSMenu) -> Option<SMAppServiceStatus> {
+            let mtm = self.mtm();
+            let bundled = in_app_bundle();
+            let notif = self.ivars().notif.load(Ordering::Relaxed);
+            if bundled && notif != NOTIF_ON {
+                let it = self.action_item("", sel!(openNotificationSettings:), "");
+                it.setAttributedTitle(Some(&parts(
+                    &[
+                        ("● ", Some(&NSColor::systemOrangeColor()), false),
+                        (
+                            if notif == NOTIF_OFF {
+                                "Turn on notifications…"
+                            } else {
+                                "Allow notifications…"
+                            },
+                            None,
+                            false,
+                        ),
+                    ],
+                    0.0,
+                )));
+                it.setToolTip(Some(&ns("ramster warns you when memory or disk runs low. With notifications off for ramster, those warnings come from Script Editor instead.")));
+                menu.addItem(&it);
+            }
+            let head = item(mtm, "Settings", None, "");
+            let submenu = NSMenu::new(mtm);
+            submenu.setAutoenablesItems(false);
+            let sampler = self.action_item("Learn when apps sit idle", sel!(toggleSampler:), "");
+            sampler.setState(if daemon::agent_installed() { 1 } else { 0 });
+            sampler.setToolTip(Some(&ns("Checks memory once a minute in the background (about 5 MB). Powers the usage report, low memory and disk warnings, and reminders like \"the emulator is usually idle by now\".")));
+            submenu.addItem(&sampler);
+            let login = self.action_item("Open at login", sel!(toggleLoginItem:), "");
+            let status = login_status();
+            match status {
+                None => {
+                    login.setEnabled(false);
+                    login.setToolTip(Some(&ns("Only available when ramster runs from ramster.app (make app), not from a bare binary.")));
+                }
+                Some(s) if s == SMAppServiceStatus::Enabled => login.setState(1),
+                Some(s) if s == SMAppServiceStatus::RequiresApproval => {
+                    login.setState(-1); // mixed
+                    login.setToolTip(Some(&ns(
+                        "Waiting for your approval in System Settings › General › Login Items.",
+                    )));
+                }
+                Some(_) => login.setState(0),
+            }
+            submenu.addItem(&login);
+            if bundled {
+                let n = self.action_item(
+                    match notif {
+                        NOTIF_ON => "Notifications: on",
+                        NOTIF_OFF => "Notifications: off",
+                        _ => "Notifications: not set up",
+                    },
+                    sel!(openNotificationSettings:),
+                    "",
+                );
+                n.setToolTip(Some(&ns(
+                    "Opens System Settings › Notifications › ramster.",
+                )));
+                submenu.addItem(&n);
+            }
+            head.setSubmenu(Some(&submenu));
+            menu.addItem(&head);
+            status
+        }
+
+        /// Ask macOS whether notifications are allowed; the answer lands in
+        /// `notif` for the next rebuild (and marks the menu dirty if it changed).
+        fn refresh_notif(&self) {
+            if !in_app_bundle() {
+                return;
+            }
+            let flag = self.ivars().notif.clone();
+            let dirty = self.ivars().dirty.clone();
+            let block =
+                block2::RcBlock::new(move |settings: std::ptr::NonNull<UNNotificationSettings>| {
+                    let v = match unsafe { settings.as_ref() }.authorizationStatus() {
+                        UNAuthorizationStatus::NotDetermined => NOTIF_UNKNOWN,
+                        UNAuthorizationStatus::Denied => NOTIF_OFF,
+                        _ => NOTIF_ON,
+                    };
+                    if flag.swap(v, Ordering::SeqCst) != v {
+                        dirty.store(true, Ordering::SeqCst);
+                    }
+                });
+            UNUserNotificationCenter::currentNotificationCenter()
+                .getNotificationSettingsWithCompletionHandler(&block);
+        }
+
         /// "AI agent sessions (n) · size" with a submenu: each session with what
         /// it started. A few syscalls per session (its working directory).
-        fn add_agents(&self, menu: &NSMenu, snap: &ramster::analyze::Snapshot) {
+        fn add_agents(&self, menu: &NSMenu, a: &agents::Accounting) {
             const SHOWN: usize = 15;
             let mtm = self.mtm();
-            let a = agents::account(snap, None);
             if a.sessions.is_empty() {
                 return;
             }
@@ -934,34 +1151,29 @@ mod bar {
             menu.addItem(&head);
         }
 
-        /// "Clean disk" submenu: what the last scan found, or a scan button.
+        /// "Free up disk space": one button for everything safe, a submenu to
+        /// pick items one by one, and when the disk was last checked.
         fn add_disk(&self, menu: &NSMenu, low: bool) {
-            const FRESH: Duration = Duration::from_secs(30 * 60);
             let mtm = self.mtm();
             let sub = NSColor::secondaryLabelColor();
             menu.addItem(&NSMenuItem::separatorItem(mtm));
-            if self.ivars().scanning.load(Ordering::Relaxed) {
-                menu.addItem(&row(mtm, "Scanning disk…", "", Some(&sub)));
-                return;
-            }
+            menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
+                &ns("Free up disk space"),
+                mtm,
+            ));
             let guard = self.ivars().disk_scan.lock();
-            let scan = guard
-                .as_ref()
-                .ok()
-                .and_then(|g| g.as_ref())
-                .filter(|d| d.at.elapsed() < FRESH);
+            let scan = guard.as_ref().ok().and_then(|g| g.as_ref());
+            let scanning = self.ivars().scanning.load(Ordering::Relaxed);
             let Some(scan) = scan else {
-                let it = self.action_item("Find disk space to clean…", sel!(scanDisk:), "");
-                if low {
-                    it.setAttributedTitle(Some(&styled(
-                        "Find disk space to clean…",
-                        Some(&NSColor::systemOrangeColor()),
-                        false,
-                        0.0,
-                    )));
-                }
-                it.setToolTip(Some(&ns("Looks for caches, old Xcode/Android/Gradle data, unused simulators and old build outputs (takes a few seconds).")));
-                menu.addItem(&it);
+                menu.addItem(&small(
+                    mtm,
+                    if scanning {
+                        "Checking your disk… (a few seconds)"
+                    } else {
+                        "Not checked yet"
+                    },
+                    &sub,
+                ));
                 return;
             };
             let busy = self.ivars().busy.load(Ordering::Relaxed);
@@ -976,77 +1188,130 @@ mod bar {
                 .enumerate()
                 .filter(|(_, i)| i.safety == CONFIRM && i.actionable())
                 .collect();
-            let total: u64 = safe.iter().chain(&confirm).map(|(_, i)| i.frees_mb).sum();
-            let head = row(mtm, "Clean disk", &fmt_mb(total), None);
-            let submenu = NSMenu::new(mtm);
-            submenu.setAutoenablesItems(false);
+            let safe_mb: u64 = safe.iter().map(|(_, i)| i.frees_mb).sum();
+            let more_mb: u64 = confirm.iter().map(|(_, i)| i.frees_mb).sum();
             if !safe.is_empty() {
-                let safe_mb: u64 = safe.iter().map(|(_, i)| i.frees_mb).sum();
                 let it = self.action_item("", sel!(cleanSafe:), "");
-                it.setAttributedTitle(Some(&styled(
-                    &format!("Clean {} safely\t{} items", fmt_mb(safe_mb), safe.len()),
-                    Some(&NSColor::systemGreenColor()),
-                    true,
+                let lead = if low { "● " } else { "" };
+                it.setAttributedTitle(Some(&parts(
+                    &[
+                        (lead, Some(&NSColor::systemOrangeColor()), true),
+                        (&format!("Clean {} now…", fmt_mb(safe_mb)), None, true),
+                        ("\tsafe", Some(&NSColor::systemGreenColor()), true),
+                    ],
                     0.0,
                 )));
                 it.setEnabled(!busy);
-                it.setToolTip(Some(&ns(
-                    "Caches and old build data that tools rebuild or download again on demand.",
-                )));
-                submenu.addItem(&it);
-                for (i, c) in &safe {
-                    let r = self.action_item("", sel!(cleanOne:), "");
-                    r.setAttributedTitle(Some(&styled(
-                        &format!("{}\t{}", c.title, fmt_mb(c.frees_mb)),
-                        Some(&sub),
-                        false,
-                        0.0,
-                    )));
-                    r.setIndentationLevel(1);
-                    r.setTag(*i as isize);
-                    r.setEnabled(!busy);
-                    r.setToolTip(Some(&ns(&clean_tip(c))));
-                    submenu.addItem(&r);
-                }
+                it.setToolTip(Some(&ns("Caches and old build data that your tools rebuild or download again when they need them. You'll see the list first.")));
+                menu.addItem(&it);
             }
-            if !confirm.is_empty() {
-                submenu.addItem(&NSMenuItem::separatorItem(mtm));
-                submenu.addItem(&NSMenuItem::sectionHeaderWithTitle(
-                    &ns("Needs your OK"),
+            if !safe.is_empty() || !confirm.is_empty() {
+                let pick = row(
                     mtm,
-                ));
-                for (i, c) in &confirm {
-                    let r = self.action_item("", sel!(cleanOne:), "");
-                    r.setAttributedTitle(Some(&styled(
-                        &format!("{}…\t{}", c.title, fmt_mb(c.frees_mb)),
-                        None,
-                        false,
-                        0.0,
-                    )));
-                    r.setTag(*i as isize);
-                    r.setEnabled(!busy);
-                    r.setToolTip(Some(&ns(&clean_tip(c))));
-                    submenu.addItem(&r);
+                    "Choose what to clean",
+                    &fmt_mb(safe_mb + more_mb),
+                    None,
+                );
+                let submenu = NSMenu::new(mtm);
+                submenu.setAutoenablesItems(false);
+                if !safe.is_empty() {
+                    submenu.addItem(&NSMenuItem::sectionHeaderWithTitle(
+                        &ns("Safe: rebuilt when needed"),
+                        mtm,
+                    ));
+                    for (i, c) in &safe {
+                        let r = self.action_item("", sel!(cleanOne:), "");
+                        r.setAttributedTitle(Some(&styled(
+                            &format!("{}\t{}", c.title, fmt_mb(c.frees_mb)),
+                            None,
+                            false,
+                            0.0,
+                        )));
+                        r.setTag(*i as isize);
+                        r.setEnabled(!busy);
+                        r.setToolTip(Some(&ns(&clean_tip(c))));
+                        submenu.addItem(&r);
+                    }
                 }
+                if !confirm.is_empty() {
+                    if !safe.is_empty() {
+                        submenu.addItem(&NSMenuItem::separatorItem(mtm));
+                    }
+                    submenu.addItem(&NSMenuItem::sectionHeaderWithTitle(
+                        &ns("You may still want these: asks first"),
+                        mtm,
+                    ));
+                    for (i, c) in &confirm {
+                        let r = self.action_item("", sel!(cleanOne:), "");
+                        r.setAttributedTitle(Some(&styled(
+                            &format!("{}…\t{}", c.title, fmt_mb(c.frees_mb)),
+                            None,
+                            false,
+                            0.0,
+                        )));
+                        r.setTag(*i as isize);
+                        r.setEnabled(!busy);
+                        r.setToolTip(Some(&ns(&clean_tip(c))));
+                        submenu.addItem(&r);
+                    }
+                }
+                submenu.addItem(&NSMenuItem::separatorItem(mtm));
+                let again = self.action_item("Check again", sel!(scanDisk:), "");
+                again.setEnabled(!busy && !scanning);
+                submenu.addItem(&again);
+                pick.setSubmenu(Some(&submenu));
+                menu.addItem(&pick);
             }
-            if safe.is_empty() && confirm.is_empty() {
-                submenu.addItem(&row(mtm, "Nothing worth cleaning", "", Some(&sub)));
-            }
-            submenu.addItem(&NSMenuItem::separatorItem(mtm));
-            let again = self.action_item("Scan again", sel!(scanDisk:), "");
-            again.setEnabled(!busy);
-            submenu.addItem(&again);
-            submenu.addItem(&row(
-                mtm,
-                &format!(
-                    "Scanned {} ago",
+            let when = if scanning {
+                "checking again…".to_string()
+            } else {
+                format!(
+                    "checked {} ago",
                     fmt_minutes(scan.at.elapsed().as_secs_f64() / 60.0)
+                )
+            };
+            let note = if safe.is_empty() && confirm.is_empty() {
+                format!("Nothing worth cleaning · {when}")
+            } else if confirm.is_empty() {
+                when
+            } else {
+                format!("{} more needs your OK · {when}", fmt_mb(more_mb))
+            };
+            menu.addItem(&small(mtm, &note, &sub));
+        }
+
+        /// What "Clean … now" will delete, before it does.
+        fn confirm_clean_safe(&self) -> bool {
+            let (total, lines) = {
+                let g = self.ivars().disk_scan.lock();
+                let Some(scan) = g.as_ref().ok().and_then(|g| g.as_ref()) else {
+                    return false;
+                };
+                let safe: Vec<&clean::Item> = scan
+                    .items
+                    .iter()
+                    .filter(|i| i.safety == SAFE && i.actionable())
+                    .collect();
+                let total: u64 = safe.iter().map(|i| i.frees_mb).sum();
+                let mut lines: Vec<String> = safe
+                    .iter()
+                    .take(8)
+                    .map(|i| format!("• {}  {}", i.title, fmt_mb(i.frees_mb)))
+                    .collect();
+                if safe.len() > 8 {
+                    lines.push(format!("• and {} more", safe.len() - 8));
+                }
+                (total, lines)
+            };
+            self.alert(
+                &format!("Clean {} of disk space?", fmt_mb(total)),
+                &format!(
+                    "{}\n\nAll of it is cache or old build data: your tools rebuild or download it again when they need it. A few builds may be slower the first time.",
+                    lines.join("\n")
                 ),
-                "",
-                Some(&sub),
-            ));
-            head.setSubmenu(Some(&submenu));
-            menu.addItem(&head);
+                &["Clean", "Cancel"],
+                false,
+            )
         }
 
         fn confirm_clean(&self, it: &clean::Item) -> bool {
@@ -1070,17 +1335,17 @@ mod bar {
             )
         }
 
-        /// Scan the disk off the main thread; the next menu open shows the result.
+        /// Check the disk off the main thread. No notification: an open menu
+        /// updates when it's done, and the next one shows it.
         fn spawn_scan(&self) {
             if self.ivars().scanning.swap(true, Ordering::SeqCst) {
                 return;
             }
             let scanning = self.ivars().scanning.clone();
             let store = self.ivars().disk_scan.clone();
+            let dirty = self.ivars().dirty.clone();
             std::thread::spawn(move || {
                 let sc = clean::scan(&Config::load(), &[]);
-                let safe = clean::sum_mb(&sc.items, SAFE);
-                let all = safe + clean::sum_mb(&sc.items, CONFIRM);
                 if let Ok(mut g) = store.lock() {
                     *g = Some(DiskScan {
                         at: Instant::now(),
@@ -1088,16 +1353,7 @@ mod bar {
                     });
                 }
                 scanning.store(false, Ordering::SeqCst);
-                let body = if all == 0 {
-                    "Nothing worth cleaning on disk.".to_string()
-                } else {
-                    format!(
-                        "{} can be cleaned, {} of it safely. Open the ramster menu › Clean disk.",
-                        fmt_mb(all),
-                        fmt_mb(safe)
-                    )
-                };
-                notify("Disk scan done", &body);
+                dirty.store(true, Ordering::SeqCst);
             });
         }
 
@@ -1111,6 +1367,7 @@ mod bar {
             let busy = self.ivars().busy.clone();
             let last = self.ivars().last_msg.clone();
             let store = self.ivars().disk_scan.clone();
+            let dirty = self.ivars().dirty.clone();
             self.refresh_title();
             std::thread::spawn(move || {
                 let cfg = Config::load();
@@ -1149,16 +1406,17 @@ mod bar {
                 let mut msg = if n == 0 {
                     format!("{label}: nothing to clean anymore")
                 } else {
-                    format!("Cleaned {} of disk ({ok}/{n} items)", fmt_mb(freed))
+                    format!("Cleaned {} of disk ({ok} of {n})", fmt_mb(freed))
                 };
                 if held > 0 {
-                    msg += &format!("; {held} in use right now, left for later");
+                    msg += &format!(", {held} in use right now left for later");
                 }
-                notify("Clean disk", &msg);
+                notify_result("Disk cleaned", &msg);
                 if let Ok(mut g) = last.lock() {
-                    *g = Some(msg);
+                    *g = Some((msg, Instant::now()));
                 }
                 busy.store(false, Ordering::SeqCst);
+                dirty.store(true, Ordering::SeqCst);
             });
         }
 
@@ -1206,6 +1464,7 @@ mod bar {
             }
             let busy = self.ivars().busy.clone();
             let last = self.ivars().last_msg.clone();
+            let dirty = self.ivars().dirty.clone();
             self.refresh_title();
             std::thread::spawn(move || {
                 let cfg = Config::load();
@@ -1230,15 +1489,19 @@ mod bar {
                         if n == 0 {
                             format!("{label}: nothing to free anymore")
                         } else {
-                            format!("Freed ~{} ({ok}/{n} items)", fmt_mb(est.max(dropped)))
+                            format!(
+                                "Freed about {} of memory ({ok} of {n})",
+                                fmt_mb(est.max(dropped))
+                            )
                         }
                     }
                 };
-                notify("Free memory", &msg);
+                notify_result("Memory freed", &msg);
                 if let Ok(mut g) = last.lock() {
-                    *g = Some(msg);
+                    *g = Some((msg, Instant::now()));
                 }
                 busy.store(false, Ordering::SeqCst);
+                dirty.store(true, Ordering::SeqCst);
             });
         }
 
@@ -1247,7 +1510,7 @@ mod bar {
             if samples.is_empty() {
                 let enable = self.alert(
                     "No usage history yet",
-                    "Turn on \"Learn my habits\" so ramster samples memory once a minute (~5 MB RAM). After a few hours the report shows what you leave open and idle.",
+                    "Turn on \"Learn when apps sit idle\" (in Settings) so ramster checks memory once a minute in the background (about 5 MB). After a few hours the report shows what you leave open and idle.",
                     &["Turn it on", "Not now"],
                     false,
                 );

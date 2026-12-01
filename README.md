@@ -67,14 +67,26 @@ checks apps downloaded by a browser. If you download `ramster-<version>.app.zip`
 app; allow it once with System Settings → Privacy & Security → **Open Anyway**, or
 `xattr -dr com.apple.quarantine ramster.app`.
 
-Turn on **Launch at login** in the menu: ramster registers itself as a login item (`SMAppService`), and
+Turn on **Settings › Open at login** in the menu: ramster registers itself as a login item (`SMAppService`), and
 macOS may ask you to approve it in System Settings → General → Login Items. This needs the app bundle;
 run as a bare binary, the item is greyed out.
 
 A native AppKit status item (Rust + objc2: no SwiftUI, no webview). The title shows memory in use,
-colored by pressure (orange = warning, red = critical). The menu shows top apps, **Free N GB safely**,
-items that need your OK (with a confirmation dialog), advice, the usage report, and a toggle for the
-background sampler.
+colored by pressure (orange = warning, red = critical). The menu reads top to bottom:
+
+- **Status** in plain words ("Memory is tight", "Disk is almost full") and what it means; hover the
+  memory/disk line for compressed memory and swap.
+- **Free up memory**: one **Free N GB now** button for the safe items, then things that might be in use
+  (each asks first).
+- **Free up disk space**: **Clean N GB now…** (shows the list before deleting) and **Choose what to clean**.
+  The disk is checked in the background when you open the menu and the last check is over an hour old;
+  the open menu updates when it's done.
+- **What's using memory**, with AI agent sessions per workspace.
+- **Tips**, the usage report, and **Settings** (learn when apps sit idle, open at login, notifications).
+  When notifications are off for ramster, **Turn on notifications…** opens System Settings.
+
+Results of what you start from the menu show at its top ("✓ Cleaned 4.2 GB of disk"), and as a
+notification when they're allowed.
 
 Built to cost as little as possible:
 
