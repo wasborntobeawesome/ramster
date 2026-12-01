@@ -17,6 +17,15 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
+    // `ramster-bar --notify <title> [body]`: post one notification as ramster.app
+    // and exit. The daemon uses it (through `open -n`) so notifications carry
+    // ramster's name and icon instead of Script Editor's.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--notify") {
+        let title = args.get(1).map(String::as_str).unwrap_or("ramster");
+        let body = args.get(2).map(String::as_str).unwrap_or("");
+        std::process::exit(if bar::notify_once(title, body) { 0 } else { 1 });
+    }
     bar::run();
 }
 
@@ -29,7 +38,7 @@ mod bar {
     use std::time::{Duration, Instant};
 
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+    use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
     use objc2::{
         define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
     };
@@ -41,10 +50,15 @@ mod bar {
         NSTextAlignment, NSTextTab, NSVariableStatusItemLength,
     };
     use objc2_foundation::{
-        NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSObject,
+        NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSError, NSObject,
         NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
     };
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
+        UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
+        UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    };
 
     use ramster::analyze::rules::{Finding, CONFIRM, INFO, SAFE};
     use ramster::analyze::{act, agents, habits, report};
@@ -199,6 +213,72 @@ mod bar {
         }
     );
 
+    thread_local! {
+        /// The menu bar app, for the notification delegate (main thread only).
+        static BAR: RefCell<Option<Retained<Bar>>> = const { RefCell::new(None) };
+        /// UNUserNotificationCenter holds its delegate weakly.
+        static DELEGATE: RefCell<Option<Retained<NotifyDelegate>>> = const { RefCell::new(None) };
+    }
+
+    define_class!(
+        /// Shows banners even while the menu is open, and opens the menu when
+        /// a notification is clicked. The system may call it off the main thread.
+        #[unsafe(super(NSObject))]
+        #[name = "RamsterNotifyDelegate"]
+        pub struct NotifyDelegate;
+
+        impl NotifyDelegate {
+            #[unsafe(method(showMenu))]
+            fn show_menu_main(&self) {
+                BAR.with(|b| {
+                    if let Some(bar) = b.borrow().as_ref() {
+                        bar.show_menu();
+                    }
+                });
+            }
+        }
+
+        unsafe impl NSObjectProtocol for NotifyDelegate {}
+
+        unsafe impl UNUserNotificationCenterDelegate for NotifyDelegate {
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(
+                &self,
+                _center: &UNUserNotificationCenter,
+                _n: &UNNotification,
+                done: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+            ) {
+                done.call((UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List,));
+            }
+
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn did_receive(
+                &self,
+                _center: &UNUserNotificationCenter,
+                _r: &UNNotificationResponse,
+                done: &block2::DynBlock<dyn Fn()>,
+            ) {
+                done.call(());
+                unsafe {
+                    let _: () = msg_send![
+                        self,
+                        performSelectorOnMainThread: sel!(showMenu),
+                        withObject: None::<&AnyObject>,
+                        waitUntilDone: false
+                    ];
+                }
+            }
+        }
+    );
+
+    impl NotifyDelegate {
+        fn new() -> Retained<Self> {
+            let this = Self::alloc().set_ivars(());
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
     // ---- helpers ------------------------------------------------------------
 
     fn ns(s: &str) -> Retained<NSString> {
@@ -313,10 +393,76 @@ mod bar {
         }
     }
 
+    /// Post a notification as ramster.app (any thread). A bare binary outside
+    /// the app bundle can't use UserNotifications; it falls back to AppleScript.
     fn notify(title: &str, body: &str) {
-        let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-        let script = format!("display notification {} with title {}", q(body), q(title));
-        let _ = run_cmd(Duration::from_secs(10), "osascript", &["-e", &script]);
+        post(title, body, None);
+    }
+
+    fn post(title: &str, body: &str, done: Option<std::sync::mpsc::Sender<()>>) {
+        if !in_app_bundle() {
+            let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+            let script = format!(
+                "display notification {} with title {}",
+                q(body),
+                q(&format!("ramster: {title}"))
+            );
+            let _ = run_cmd(Duration::from_secs(10), "osascript", &["-e", &script]);
+            if let Some(tx) = done {
+                let _ = tx.send(());
+            }
+            return;
+        }
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&ns(title));
+        content.setBody(&ns(body));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let req = UNNotificationRequest::requestWithIdentifier_content_trigger(
+            &ns(&format!("ramster-{nanos}")),
+            &content,
+            None,
+        );
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        match done {
+            Some(tx) => {
+                let block = block2::RcBlock::new(move |_err: *mut NSError| {
+                    let _ = tx.send(());
+                });
+                center.addNotificationRequest_withCompletionHandler(&req, Some(&block));
+            }
+            None => center.addNotificationRequest_withCompletionHandler(&req, None),
+        }
+    }
+
+    /// Ask once for permission to show notifications (macOS remembers the answer).
+    fn request_authorization(done: Option<std::sync::mpsc::Sender<()>>) {
+        let block = block2::RcBlock::new(move |_granted: Bool, _err: *mut NSError| {
+            if let Some(tx) = &done {
+                let _ = tx.send(());
+            }
+        });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .requestAuthorizationWithOptions_completionHandler(
+                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                &block,
+            );
+    }
+
+    /// `--notify` mode: post one notification and wait until it is handed to
+    /// the system (the first time, until you answer the permission prompt).
+    pub fn notify_once(title: &str, body: &str) -> bool {
+        if !in_app_bundle() {
+            eprintln!("ramster-bar --notify only works inside ramster.app");
+            return false;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        request_authorization(Some(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(60));
+        let (tx, rx) = std::sync::mpsc::channel();
+        post(title, body, Some(tx));
+        rx.recv_timeout(Duration::from_secs(10)).is_ok()
     }
 
     /// The CLI binary that should run as the launchd daemon: our sibling in the
@@ -371,6 +517,15 @@ mod bar {
 
         fn target(&self) -> &AnyObject {
             self.as_ref()
+        }
+
+        /// Open the status item's menu (after a notification was clicked).
+        fn show_menu(&self) {
+            if let Some(item) = self.ivars().item.borrow().as_ref() {
+                if let Some(button) = item.button(self.mtm()) {
+                    unsafe { button.performClick(None) };
+                }
+            }
         }
 
         fn action_item(&self, title: &str, action: Sel, key: &str) -> Retained<NSMenuItem> {
@@ -904,7 +1059,7 @@ mod bar {
                         fmt_mb(safe)
                     )
                 };
-                notify("ramster", &body);
+                notify("Disk scan done", &body);
             });
         }
 
@@ -961,7 +1116,7 @@ mod bar {
                 if held > 0 {
                     msg += &format!("; {held} in use right now, left for later");
                 }
-                notify("ramster", &msg);
+                notify(&msg, "");
                 if let Ok(mut g) = last.lock() {
                     *g = Some(msg);
                 }
@@ -1041,7 +1196,7 @@ mod bar {
                         }
                     }
                 };
-                notify("ramster", &msg);
+                notify(&msg, "");
                 if let Ok(mut g) = last.lock() {
                     *g = Some(msg);
                 }
@@ -1208,6 +1363,14 @@ mod bar {
         status.setMenu(Some(&menu));
         *bar.ivars().item.borrow_mut() = Some(status);
         bar.refresh_title();
+        BAR.with(|b| *b.borrow_mut() = Some(bar.clone()));
+        if in_app_bundle() {
+            let delegate = NotifyDelegate::new();
+            UNUserNotificationCenter::currentNotificationCenter()
+                .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
+            request_authorization(None);
+        }
 
         // Warm the launchctl/lsof/docker facts so the first menu open has them.
         ramster::analyze::facts::prefetch(ramster::analyze::facts::Need {

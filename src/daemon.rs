@@ -393,14 +393,65 @@ fn applescript_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Notification as ramster.app when it's installed: its name and icon, and
+/// clicking opens the ramster menu. Without the app, AppleScript posts it
+/// (shown as coming from Script Editor).
 #[cfg(target_os = "macos")]
 fn notify(title: &str, body: &str) {
+    if let Some(app) = app_bundle() {
+        let app = app.to_string_lossy();
+        let (ok, _) = run(
+            Duration::from_secs(10),
+            "/usr/bin/open",
+            &["-n", "-g", "-a", &app, "--args", "--notify", title, body],
+        );
+        if ok {
+            return;
+        }
+    }
     let script = format!(
         "display notification {} with title {}",
         applescript_str(body),
         applescript_str(&format!("ramster: {title}"))
     );
     let _ = run(Duration::from_secs(10), "osascript", &["-e", &script]);
+}
+
+/// ramster.app to post notifications through: the bundle this binary lives in,
+/// else ~/Applications, /Applications, or next to a Homebrew install.
+#[cfg(target_os = "macos")]
+pub fn app_bundle() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok();
+    app_bundle_for(exe.as_deref(), std::path::Path::new(&crate::util::home()))
+}
+
+#[cfg(target_os = "macos")]
+fn app_bundle_for(
+    exe: Option<&std::path::Path>,
+    home: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(exe) = exe {
+        // X.app/Contents/MacOS/ramster
+        if let Some(app) = exe.ancestors().nth(3) {
+            if app.extension().is_some_and(|x| x == "app") {
+                cands.push(app.to_path_buf());
+            }
+        }
+    }
+    cands.push(home.join("Applications/ramster.app"));
+    cands.push(PathBuf::from("/Applications/ramster.app"));
+    // Homebrew: <prefix>/bin/ramster next to <prefix>/ramster.app
+    if let Some(prefix) = exe.and_then(|e| e.parent()?.parent()) {
+        cands.push(prefix.join("ramster.app"));
+    }
+    // Older copies don't know `--notify` and would start a second menu bar item.
+    cands.into_iter().find(|a| {
+        a.join("Contents/MacOS/ramster-bar").is_file()
+            && std::fs::read_to_string(a.join("Contents/Info.plist"))
+                .is_ok_and(|p| p.contains("RamsterCanNotify"))
+    })
 }
 
 /// Desktop notification through the freedesktop `notify-send`, when installed.
@@ -733,6 +784,52 @@ mod service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finds_the_app_to_notify_through() {
+        let root = std::env::temp_dir().join(format!("ramster-appb-{}", std::process::id()));
+        let mk = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"").unwrap();
+            if let Some(app) = rel.strip_suffix("/Contents/MacOS/ramster-bar") {
+                std::fs::write(
+                    root.join(app).join("Contents/Info.plist"),
+                    "<key>RamsterCanNotify</key><true/>",
+                )
+                .unwrap();
+            }
+        };
+        // An old copy without --notify is never used.
+        let old = root.join("home/Applications/ramster.app/Contents/MacOS");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("ramster-bar"), b"").unwrap();
+        mk("dist/ramster.app/Contents/MacOS/ramster-bar");
+        mk("dist/ramster.app/Contents/MacOS/ramster");
+        mk("Cellar/ramster/1.0/bin/ramster");
+        mk("Cellar/ramster/1.0/ramster.app/Contents/MacOS/ramster-bar");
+        let home = root.join("home");
+        // The CLI inside the bundle uses its own app.
+        let exe = root.join("dist/ramster.app/Contents/MacOS/ramster");
+        assert_eq!(
+            app_bundle_for(Some(&exe), &home),
+            Some(root.join("dist/ramster.app"))
+        );
+        // Homebrew: the app next to bin/.
+        let exe = root.join("Cellar/ramster/1.0/bin/ramster");
+        assert_eq!(
+            app_bundle_for(Some(&exe), &home),
+            Some(root.join("Cellar/ramster/1.0/ramster.app"))
+        );
+        // An up-to-date ~/Applications copy wins over the Homebrew one.
+        mk("home/Applications/ramster.app/Contents/MacOS/ramster-bar");
+        assert_eq!(
+            app_bundle_for(Some(&exe), &home),
+            Some(home.join("Applications/ramster.app"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn disk_warning_has_its_own_timer() {

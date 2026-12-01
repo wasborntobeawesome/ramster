@@ -39,8 +39,11 @@ APP_ZIP   := dist/ramster-$(VERSION).app.zip
 build:
 	cargo build --release
 
+# rm first: overwriting a running, signed binary in place makes macOS kill
+# it (OS_REASON_CODESIGNING) the next time it starts; a new file is fine.
 install: build
 	install -d $(PREFIX)/bin
+	rm -f $(PREFIX)/bin/ramster
 	install -m 755 $(BIN) $(PREFIX)/bin/ramster
 	@echo "installed $(PREFIX)/bin/ramster"
 

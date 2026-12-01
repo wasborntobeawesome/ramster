@@ -239,7 +239,10 @@ Before starting memory-heavy work (Gradle/Xcode builds, emulators, Docker, big t
 `ramster agent install` starts `ramster daemon` at login: on macOS through
 `~/Library/LaunchAgents/dev.ramster.daemon.plist`, on Linux as the systemd user service
 `~/.config/systemd/user/ramster.service` (`systemctl --user status ramster`). Notifications use
-`notify-send` on Linux.
+`notify-send` on Linux. On macOS they come from ramster.app (its name and icon; clicking one opens the
+ramster menu) when it is in `~/Applications`, `/Applications` or next to a Homebrew install; allow them once
+in System Settings › Notifications › ramster. Without the app, AppleScript posts them, so macOS shows them
+as Script Editor's.
 
 - Samples every 60 s; ~4.6 MB footprint, a few ms of CPU per sample, low-priority I/O.
 - History: `~/.ramster/history/YYYY-MM-DD.ndjson`, about 3 MB a day, kept 7 days. Finished days are
