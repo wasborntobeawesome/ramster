@@ -394,16 +394,18 @@ fn applescript_str(s: &str) -> String {
 }
 
 /// Notification as ramster.app when it's installed: its name and icon, and
-/// clicking opens the ramster menu. Without the app, AppleScript posts it
-/// (shown as coming from Script Editor).
+/// clicking opens the ramster menu. Its `--notify` mode exits 0 only when the
+/// system accepted the notification; otherwise (notifications off, not decided
+/// yet, no app) AppleScript posts it, shown as Script Editor's, so a warning
+/// is never lost.
 #[cfg(target_os = "macos")]
 fn notify(title: &str, body: &str) {
     if let Some(app) = app_bundle() {
-        let app = app.to_string_lossy();
+        let bin = app.join("Contents/MacOS/ramster-bar");
         let (ok, _) = run(
-            Duration::from_secs(10),
-            "/usr/bin/open",
-            &["-n", "-g", "-a", &app, "--args", "--notify", title, body],
+            Duration::from_secs(15),
+            &bin.to_string_lossy(),
+            &["--notify", title, body],
         );
         if ok {
             return;
@@ -422,13 +424,18 @@ fn notify(title: &str, body: &str) {
 #[cfg(target_os = "macos")]
 pub fn app_bundle() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok();
-    app_bundle_for(exe.as_deref(), std::path::Path::new(&crate::util::home()))
+    app_bundle_for(
+        exe.as_deref(),
+        &std::path::Path::new(&crate::util::home()).join("Applications"),
+        std::path::Path::new("/Applications"),
+    )
 }
 
 #[cfg(target_os = "macos")]
 fn app_bundle_for(
     exe: Option<&std::path::Path>,
-    home: &std::path::Path,
+    user_apps: &std::path::Path,
+    system_apps: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
     let mut cands: Vec<PathBuf> = Vec::new();
@@ -440,18 +447,36 @@ fn app_bundle_for(
             }
         }
     }
-    cands.push(home.join("Applications/ramster.app"));
-    cands.push(PathBuf::from("/Applications/ramster.app"));
+    cands.push(user_apps.join("ramster.app"));
+    cands.push(system_apps.join("ramster.app"));
     // Homebrew: <prefix>/bin/ramster next to <prefix>/ramster.app
     if let Some(prefix) = exe.and_then(|e| e.parent()?.parent()) {
         cands.push(prefix.join("ramster.app"));
     }
     // Older copies don't know `--notify` and would start a second menu bar item.
-    cands.into_iter().find(|a| {
-        a.join("Contents/MacOS/ramster-bar").is_file()
-            && std::fs::read_to_string(a.join("Contents/Info.plist"))
-                .is_ok_and(|p| p.contains("RamsterCanNotify"))
-    })
+    cands
+        .into_iter()
+        .find(|a| a.join("Contents/MacOS/ramster-bar").is_file() && can_notify(a))
+}
+
+/// Does this ramster.app declare `RamsterCanNotify` = true? plutil reads XML
+/// and binary plists alike.
+#[cfg(target_os = "macos")]
+fn can_notify(app: &std::path::Path) -> bool {
+    let plist = app.join("Contents/Info.plist");
+    let (ok, out) = run(
+        Duration::from_secs(5),
+        "/usr/bin/plutil",
+        &[
+            "-extract",
+            "RamsterCanNotify",
+            "raw",
+            "-o",
+            "-",
+            &plist.to_string_lossy(),
+        ],
+    );
+    ok && out.trim() == "true"
 }
 
 /// Desktop notification through the freedesktop `notify-send`, when installed.
@@ -789,45 +814,57 @@ mod tests {
     #[test]
     fn finds_the_app_to_notify_through() {
         let root = std::env::temp_dir().join(format!("ramster-appb-{}", std::process::id()));
-        let mk = |rel: &str| {
-            let p = root.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, b"").unwrap();
-            if let Some(app) = rel.strip_suffix("/Contents/MacOS/ramster-bar") {
-                std::fs::write(
-                    root.join(app).join("Contents/Info.plist"),
-                    "<key>RamsterCanNotify</key><true/>",
-                )
-                .unwrap();
-            }
+        let plist = |v: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+                 <key>CFBundleIdentifier</key><string>dev.ramster.bar</string>{v}</dict></plist>\n"
+            )
         };
-        // An old copy without --notify is never used.
-        let old = root.join("home/Applications/ramster.app/Contents/MacOS");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("ramster-bar"), b"").unwrap();
-        mk("dist/ramster.app/Contents/MacOS/ramster-bar");
-        mk("dist/ramster.app/Contents/MacOS/ramster");
-        mk("Cellar/ramster/1.0/bin/ramster");
-        mk("Cellar/ramster/1.0/ramster.app/Contents/MacOS/ramster-bar");
-        let home = root.join("home");
-        // The CLI inside the bundle uses its own app.
-        let exe = root.join("dist/ramster.app/Contents/MacOS/ramster");
+        // An app bundle at `rel` whose Info.plist has `extra`.
+        let app = |rel: &str, extra: &str| {
+            let a = root.join(rel);
+            std::fs::create_dir_all(a.join("Contents/MacOS")).unwrap();
+            std::fs::write(a.join("Contents/MacOS/ramster-bar"), b"").unwrap();
+            std::fs::write(a.join("Contents/Info.plist"), plist(extra)).unwrap();
+        };
+        let yes = "<key>RamsterCanNotify</key><true/>";
+        let user = root.join("home/Applications");
+        let system = root.join("Applications");
+        std::fs::create_dir_all(&system).unwrap();
+        app("dist/ramster.app", yes);
+        std::fs::write(root.join("dist/ramster.app/Contents/MacOS/ramster"), b"").unwrap();
+        app("Cellar/ramster/1.0/ramster.app", yes);
+        std::fs::create_dir_all(root.join("Cellar/ramster/1.0/bin")).unwrap();
+        std::fs::write(root.join("Cellar/ramster/1.0/bin/ramster"), b"").unwrap();
+        // Older copies (no key, or false) are never used.
+        app("home/Applications/ramster.app", "");
+        app(
+            "Applications/ramster.app",
+            "<key>RamsterCanNotify</key><false/>",
+        );
+
+        let find = |exe: &str| app_bundle_for(Some(&root.join(exe)), &user, &system);
+        // The CLI inside a bundle uses its own app.
         assert_eq!(
-            app_bundle_for(Some(&exe), &home),
+            find("dist/ramster.app/Contents/MacOS/ramster"),
             Some(root.join("dist/ramster.app"))
         );
         // Homebrew: the app next to bin/.
-        let exe = root.join("Cellar/ramster/1.0/bin/ramster");
+        let brew = "Cellar/ramster/1.0/bin/ramster";
         assert_eq!(
-            app_bundle_for(Some(&exe), &home),
+            find(brew),
             Some(root.join("Cellar/ramster/1.0/ramster.app"))
         );
-        // An up-to-date ~/Applications copy wins over the Homebrew one.
-        mk("home/Applications/ramster.app/Contents/MacOS/ramster-bar");
-        assert_eq!(
-            app_bundle_for(Some(&exe), &home),
-            Some(home.join("Applications/ramster.app"))
+        // An up-to-date ~/Applications copy wins, also as a binary plist.
+        app("home/Applications/ramster.app", yes);
+        let info = user.join("ramster.app/Contents/Info.plist");
+        let (ok, out) = run(
+            Duration::from_secs(5),
+            "/usr/bin/plutil",
+            &["-convert", "binary1", &info.to_string_lossy()],
         );
+        assert!(ok, "{out}");
+        assert_eq!(find(brew), Some(user.join("ramster.app")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

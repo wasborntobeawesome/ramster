@@ -41,6 +41,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # Launch at login (SMAppService) for ramster-bar only.
 objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
 # Notifications posted as ramster.app (own icon, click opens the menu), for ramster-bar only.
-objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNNotificationSettings"] }
 block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSMenu", "NSMenuItem", "NSImage", "NSColor", "NSAttributedString", "NSFont", "NSAlert", "NSRunningApplication", "NSWindow", "NSText", "NSParagraphStyle", "NSCell", "NSButtonCell", "NSActionCell", "NSFontDescriptor", "objc2-core-foundation"] }

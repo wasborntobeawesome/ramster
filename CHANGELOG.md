@@ -6,9 +6,8 @@
 - New icon: a memory chip whose face is a screen of falling green code.
 - Notifications come from ramster.app (name, icon, click opens the menu) instead of Script Editor:
   the menu bar app posts them with UserNotifications, and the sampler hands its notifications to
-  ramster.app (`ramster-bar --notify`).
-- `make install` replaces the binary instead of overwriting it in place, which made macOS kill the
-  restarted sampler (`OS_REASON_CODESIGNING`).
+  ramster.app (`ramster-bar --notify`). When notifications are off for ramster or not decided yet,
+  they still go out through AppleScript, so no warning is lost.
 
 **Disk cleanup**
 - `ramster clean` (and MCP `disk_scan` / `disk_clean`): caches and build data that tools rebuild on demand,

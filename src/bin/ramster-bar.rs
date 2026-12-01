@@ -24,7 +24,7 @@ fn main() {
     if args.first().map(String::as_str) == Some("--notify") {
         let title = args.get(1).map(String::as_str).unwrap_or("ramster");
         let body = args.get(2).map(String::as_str).unwrap_or("");
-        std::process::exit(if bar::notify_once(title, body) { 0 } else { 1 });
+        std::process::exit(bar::notify_once(title, body));
     }
     bar::run();
 }
@@ -55,9 +55,10 @@ mod bar {
     };
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
     use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
-        UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
-        UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+        UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent,
+        UNNotification, UNNotificationPresentationOptions, UNNotificationRequest,
+        UNNotificationResponse, UNNotificationSettings, UNUserNotificationCenter,
+        UNUserNotificationCenterDelegate,
     };
 
     use ramster::analyze::rules::{Finding, CONFIRM, INFO, SAFE};
@@ -88,6 +89,8 @@ mod bar {
         last_msg: Arc<Mutex<Option<String>>>,
         scanning: Arc<AtomicBool>,
         disk_scan: Arc<Mutex<Option<DiskScan>>>,
+        /// The menu is showing (a notification click must not toggle it shut).
+        menu_open: std::cell::Cell<bool>,
     }
 
     define_class!(
@@ -209,6 +212,16 @@ mod bar {
             #[unsafe(method(menuNeedsUpdate:))]
             fn menu_needs_update(&self, menu: &NSMenu) {
                 self.rebuild(menu);
+            }
+
+            #[unsafe(method(menuWillOpen:))]
+            fn menu_will_open(&self, _menu: &NSMenu) {
+                self.ivars().menu_open.set(true);
+            }
+
+            #[unsafe(method(menuDidClose:))]
+            fn menu_did_close(&self, _menu: &NSMenu) {
+                self.ivars().menu_open.set(false);
             }
         }
     );
@@ -393,26 +406,28 @@ mod bar {
         }
     }
 
-    /// Post a notification as ramster.app (any thread). A bare binary outside
-    /// the app bundle can't use UserNotifications; it falls back to AppleScript.
+    /// Post a notification (any thread; may wait a few seconds, so call it off
+    /// the main thread). As ramster.app when notifications are allowed; else,
+    /// and when posting fails, through AppleScript, so it is never lost (it
+    /// then shows as Script Editor's).
     fn notify(title: &str, body: &str) {
-        post(title, body, None);
+        if !(in_app_bundle() && authorized() == Some(true) && post(title, body)) {
+            applescript_notify(title, body);
+        }
     }
 
-    fn post(title: &str, body: &str, done: Option<std::sync::mpsc::Sender<()>>) {
-        if !in_app_bundle() {
-            let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-            let script = format!(
-                "display notification {} with title {}",
-                q(body),
-                q(&format!("ramster: {title}"))
-            );
-            let _ = run_cmd(Duration::from_secs(10), "osascript", &["-e", &script]);
-            if let Some(tx) = done {
-                let _ = tx.send(());
-            }
-            return;
-        }
+    fn applescript_notify(title: &str, body: &str) {
+        let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let script = format!(
+            "display notification {} with title {}",
+            q(body),
+            q(&format!("ramster: {title}"))
+        );
+        let _ = run_cmd(Duration::from_secs(10), "osascript", &["-e", &script]);
+    }
+
+    /// Hand one notification to the system; true once it accepted it.
+    fn post(title: &str, body: &str) -> bool {
         let content = UNMutableNotificationContent::new();
         content.setTitle(&ns(title));
         content.setBody(&ns(body));
@@ -424,25 +439,37 @@ mod bar {
             &content,
             None,
         );
-        let center = UNUserNotificationCenter::currentNotificationCenter();
-        match done {
-            Some(tx) => {
-                let block = block2::RcBlock::new(move |_err: *mut NSError| {
-                    let _ = tx.send(());
-                });
-                center.addNotificationRequest_withCompletionHandler(&req, Some(&block));
-            }
-            None => center.addNotificationRequest_withCompletionHandler(&req, None),
+        let (tx, rx) = std::sync::mpsc::channel();
+        let block = block2::RcBlock::new(move |err: *mut NSError| {
+            let _ = tx.send(err.is_null());
+        });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .addNotificationRequest_withCompletionHandler(&req, Some(&block));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+    }
+
+    /// Are notifications allowed? None: not decided yet (or no answer in time).
+    /// Asked each time, so turning them on or off in System Settings counts.
+    fn authorized() -> Option<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let block =
+            block2::RcBlock::new(move |settings: std::ptr::NonNull<UNNotificationSettings>| {
+                let status = unsafe { settings.as_ref() }.authorizationStatus();
+                let _ = tx.send(status);
+            });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .getNotificationSettingsWithCompletionHandler(&block);
+        match rx.recv_timeout(Duration::from_secs(3)).ok()? {
+            UNAuthorizationStatus::NotDetermined => None,
+            UNAuthorizationStatus::Denied => Some(false),
+            _ => Some(true), // authorized, provisional, ephemeral
         }
     }
 
-    /// Ask once for permission to show notifications (macOS remembers the answer).
-    fn request_authorization(done: Option<std::sync::mpsc::Sender<()>>) {
-        let block = block2::RcBlock::new(move |_granted: Bool, _err: *mut NSError| {
-            if let Some(tx) = &done {
-                let _ = tx.send(());
-            }
-        });
+    /// Ask for permission to show notifications (macOS shows the prompt once
+    /// and remembers the answer).
+    fn request_authorization() {
+        let block = block2::RcBlock::new(|_granted: Bool, _err: *mut NSError| {});
         UNUserNotificationCenter::currentNotificationCenter()
             .requestAuthorizationWithOptions_completionHandler(
                 UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
@@ -450,19 +477,25 @@ mod bar {
             );
     }
 
-    /// `--notify` mode: post one notification and wait until it is handed to
-    /// the system (the first time, until you answer the permission prompt).
-    pub fn notify_once(title: &str, body: &str) -> bool {
+    /// `--notify` mode, for the daemon: post one notification as ramster.app.
+    /// Exit status 0 only when the system accepted it; the daemon falls back to
+    /// AppleScript otherwise. While permission is undecided it asks for it and
+    /// reports failure right away rather than keep the daemon waiting.
+    pub fn notify_once(title: &str, body: &str) -> i32 {
         if !in_app_bundle() {
             eprintln!("ramster-bar --notify only works inside ramster.app");
-            return false;
+            return 3;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        request_authorization(Some(tx));
-        let _ = rx.recv_timeout(Duration::from_secs(60));
-        let (tx, rx) = std::sync::mpsc::channel();
-        post(title, body, Some(tx));
-        rx.recv_timeout(Duration::from_secs(10)).is_ok()
+        match authorized() {
+            Some(true) if post(title, body) => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+            None => {
+                request_authorization();
+                std::thread::sleep(Duration::from_millis(500)); // let the request reach the system
+                4
+            }
+        }
     }
 
     /// The CLI binary that should run as the launchd daemon: our sibling in the
@@ -511,6 +544,7 @@ mod bar {
                 last_msg: Arc::new(Mutex::new(None)),
                 scanning: Arc::new(AtomicBool::new(false)),
                 disk_scan: Arc::new(Mutex::new(None)),
+                menu_open: std::cell::Cell::new(false),
             });
             unsafe { msg_send![super(this), init] }
         }
@@ -519,8 +553,12 @@ mod bar {
             self.as_ref()
         }
 
-        /// Open the status item's menu (after a notification was clicked).
+        /// Open the status item's menu (after a notification was clicked);
+        /// left alone when it is already open.
         fn show_menu(&self) {
+            if self.ivars().menu_open.get() {
+                return;
+            }
             if let Some(item) = self.ivars().item.borrow().as_ref() {
                 if let Some(button) = item.button(self.mtm()) {
                     unsafe { button.performClick(None) };
@@ -1116,7 +1154,7 @@ mod bar {
                 if held > 0 {
                     msg += &format!("; {held} in use right now, left for later");
                 }
-                notify(&msg, "");
+                notify("Clean disk", &msg);
                 if let Ok(mut g) = last.lock() {
                     *g = Some(msg);
                 }
@@ -1196,7 +1234,7 @@ mod bar {
                         }
                     }
                 };
-                notify(&msg, "");
+                notify("Free memory", &msg);
                 if let Ok(mut g) = last.lock() {
                     *g = Some(msg);
                 }
@@ -1369,7 +1407,7 @@ mod bar {
             UNUserNotificationCenter::currentNotificationCenter()
                 .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
-            request_authorization(None);
+            request_authorization();
         }
 
         // Warm the launchctl/lsof/docker facts so the first menu open has them.
